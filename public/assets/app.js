@@ -223,8 +223,8 @@ function verifyBanner() {
 function kycBanner(ch) {
   if (!state.me.user.emailVerified) return verifyBanner();
   const k = state.me.kyc;
-  if (k?.status === 'REJECTED') {
-    return html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>实名认证未通过</b><div class="small">${k.rejectReason || '请检查资料后重新提交'}。不影响继续使用不记名卡。</div></div>
+  if (k?.status === 'REJECTED' || k?.status === 'REVOKED') {
+    return html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>${k.status === 'REVOKED' ? '实名资料需要重新提交' : '实名认证未通过'}</b><div class="small">${k.rejectReason || '请检查资料后重新提交'}。不影响继续使用不记名卡。</div></div>
       <button class="btn sm" data-kyc>重新提交</button></div>`;
   }
   // No cardholder yet is fine: one is created on the first card.
@@ -258,7 +258,7 @@ function bindKyc(root) {
 
 const canIssue = () => state.me.user.emailVerified && (!state.me.cardholder || state.me.cardholder.status === 'READY');
 /** [label, tone] of the platform real-name verification. */
-const REAL_NAME = { NONE: ['未实名', ''], PENDING: ['审核中', 'warn'], APPROVED: ['已实名', 'ok'], REJECTED: ['未通过', 'bad'] };
+const REAL_NAME = { NONE: ['未实名', ''], PENDING: ['审核中', 'warn'], APPROVED: ['已实名', 'ok'], REJECTED: ['未通过', 'bad'], REVOKED: ['需重新提交', 'warn'] };
 const realNameState = (k) => REAL_NAME[k?.status ?? 'NONE'];
 
 // =====================================================================
@@ -563,8 +563,9 @@ async function profilePage(root, _p, stale) {
             ? html`<p class="muted small">资料已于 ${fmtDate(me.kyc.submittedAt)} 提交，通常 1 个工作日内审核完成。审核期间可正常开卡和用卡（不记名卡）。</p>
                 <button class="btn" data-kyc-refresh>${raw(icons.refresh)}刷新状态</button>`
             : html`${me.kyc.status === 'REJECTED' ? html`<p class="small bad-text">未通过：${me.kyc.rejectReason ?? ''}</p>` : ''}
+                ${me.kyc.status === 'REVOKED' ? html`<p class="small bad-text">实名已被撤销，请修改后重新提交：${me.kyc.rejectReason ?? ''}</p>` : ''}
                 <p class="muted small">目前开出的是不记名卡，无需提交身份资料。上传证件完成实名认证后，新开的卡为实名卡。</p>
-                ${me.user.emailVerified ? html`<p><button class="btn" data-kyc>${raw(icons.shield)}${me.kyc.status === 'REJECTED' ? '重新提交' : '实名认证'}</button></p>` : ''}`}
+                ${me.user.emailVerified ? html`<p><button class="btn" data-kyc>${raw(icons.shield)}${me.kyc.status === 'REJECTED' || me.kyc.status === 'REVOKED' ? '重新提交' : '实名认证'}</button></p>` : ''}`}
       </div>
       <div class="panel panel-pad">
         <div class="row between"><h2>钱包</h2><a href="#/deposits" class="small">充值记录</a></div>
@@ -653,12 +654,12 @@ function kycRequiredDialog(productName, closeIssue) {
   const pending = k.status === 'PENDING';
   openSheet({
     title: '需要实名认证',
-    submitLabel: pending ? '知道了' : k.status === 'REJECTED' ? '重新提交实名' : '去实名认证',
+    submitLabel: pending ? '知道了' : k.status === 'REJECTED' || k.status === 'REVOKED' ? '重新提交实名' : '去实名认证',
     body: html`<div class="form">
       <div class="banner info small">${raw(icons.shield)}<div class="grow">「${productName}」需要完成实名认证后才能开卡。</div></div>
       <p class="small muted">${pending
         ? `你的实名资料已于 ${fmtDate(k.submittedAt)} 提交，正在审核中，通过后即可开这个产品的卡。现在也可以先选择其它卡产品。`
-        : k.status === 'REJECTED' ? `上次实名未通过：${k.rejectReason ?? ''}。请重新提交资料，审核通过后即可开卡。`
+        : k.status === 'REJECTED' || k.status === 'REVOKED' ? `上次实名${k.status === 'REVOKED' ? '已被撤销' : '未通过'}：${k.rejectReason ?? ''}。请重新提交资料，审核通过后即可开卡。`
           : '提交身份资料后由平台审核，通常 1 个工作日内完成。也可以先选择其它卡产品。'}</p></div>`,
     onSubmit: async () => {
       if (pending) return;

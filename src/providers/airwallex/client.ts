@@ -78,10 +78,12 @@ export class AirwallexClient {
     const json = text ? safeJson(text) : undefined;
 
     if (!res.ok) {
-      const err = (json ?? {}) as { code?: string; message?: string };
+      // Validation errors name the offending field in `source` (e.g. individual.address.postcode).
+      const err = (json ?? {}) as { code?: string; message?: string; source?: string };
+      const detail = err.message ?? err.code ?? (text.slice(0, 200) || res.statusText);
       throw new ProviderError({
         provider: PROVIDER,
-        message: `Airwallex ${method} ${path} failed (${res.status}): ${err.message ?? err.code ?? (text.slice(0, 200) || res.statusText)}`,
+        message: `Airwallex ${method} ${path} failed (${res.status}): ${detail}${err.source ? ` [field: ${err.source}]` : ''}`,
         httpStatus: res.status,
         code: err.code,
         retryable: res.status === 429 || res.status >= 500,

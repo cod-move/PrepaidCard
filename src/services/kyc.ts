@@ -9,7 +9,8 @@ import { AppError, conflict, notFound } from '../errors.ts';
 import type { CardholderIdentity } from '../providers/types.ts';
 import type { SecretBox } from '../security/secretBox.ts';
 
-export type KycStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+/** REVOKED: an approval withdrawn by an admin (e.g. wrong data); the user submits again. */
+export type KycStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVOKED';
 export const KYC_DOC_KINDS = ['ID_FRONT', 'ID_BACK', 'SELFIE', 'PROOF_OF_ADDRESS'] as const;
 export type KycDocKind = (typeof KYC_DOC_KINDS)[number];
 export type KycIdType = 'PASSPORT' | 'ID_CARD' | 'DRIVERS_LICENSE';
@@ -171,7 +172,7 @@ export class KycService {
       status: s?.status ?? 'NONE',
       submittedAt: s?.createdAt ?? null,
       reviewedAt: s?.reviewedAt ?? null,
-      rejectReason: s?.status === 'REJECTED' ? s.rejectReason : null,
+      rejectReason: s?.status === 'REJECTED' || s?.status === 'REVOKED' ? s.rejectReason : null,
       fullName: s?.status === 'APPROVED' ? s.fullName : null,
     };
   }
@@ -234,6 +235,19 @@ export class KycService {
 
   reject(id: string, adminId: string, reason: string): KycSubmission {
     return this.review(id, adminId, 'REJECTED', reason);
+  }
+
+  /** Withdraw an approval so the user can submit corrected data; the reason is shown to them. */
+  revoke(id: string, adminId: string, reason: string): KycSubmission {
+    const now = nowIso();
+    const res = this.db
+      .prepare(`UPDATE kyc_submissions SET status = 'REVOKED', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ? AND status = 'APPROVED'`)
+      .run(reason, adminId, now, now, id);
+    if (Number(res.changes) === 0) {
+      this.get(id);
+      throw conflict('kyc_not_approved', '只能撤销已通过的实名');
+    }
+    return this.get(id);
   }
 
   private review(id: string, adminId: string, status: KycStatus, reason: string | null): KycSubmission {

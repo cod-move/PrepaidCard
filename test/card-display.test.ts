@@ -257,6 +257,46 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(services.cardholders.get(ch.id).type, 'INDIVIDUAL');
   });
 
+  it('an admin can revoke an approval with bad data; the user resubmits and the new identity is synced', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    await c('POST', '/kyc', kycBody({ address: { line1: '1 Main St', city: 'NYC', postcode: 'bad', country: 'US' } }));
+    const admin = await signedUp();
+    const adminId = (services.db.prepare('SELECT id FROM users WHERE email = ?').get(admin.email) as { id: string }).id;
+    services.users.setRole(adminId, 'admin');
+    const a = admin.c;
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+
+    const orig = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async () => { throw new ProviderError({ provider: 'mock', message: 'Must be a valid postcode', retryable: false }); };
+    await a('POST', `/admin/api/kyc/${id}/approve`);
+    assert.equal((await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json().error.code, 'cardholder_upgrade_failed');
+    mock.updateCardholder = orig;
+
+    // Revoking needs step-up and an approved submission.
+    assert.equal((await a('POST', `/admin/api/kyc/${id}/revoke`, { reason: '邮编格式不正确' })).statusCode, 403);
+    await stepUp(a, admin.email);
+    const revoked = await a('POST', `/admin/api/kyc/${id}/revoke`, { reason: '邮编格式不正确' });
+    assert.equal(revoked.statusCode, 200, revoked.body);
+    assert.equal(revoked.json().submission.status, 'REVOKED');
+    assert.equal((await a('POST', `/admin/api/kyc/${id}/revoke`, { reason: '再次撤销' })).json().error.code, 'kyc_not_approved');
+
+    const me = (await c('GET', '/me')).json();
+    assert.deepEqual([me.kyc.status, me.kyc.rejectReason], ['REVOKED', '邮编格式不正确']);
+    assert.equal(me.cardholder.syncError, null, 'the failed sync is cleared');
+    // Back to non-personalized cards until the new data is approved.
+    const plain = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal(personalizedOf(plain.id), false);
+
+    assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
+    const id2 = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const approved = (await a('POST', `/admin/api/kyc/${id2}/approve`)).json();
+    assert.equal(approved.sync[0].cardholder.type, 'INDIVIDUAL');
+    const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal(personalizedOf(card.id), true);
+  });
+
   it('issuing retries a failed identity sync before giving up', async () => {
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });

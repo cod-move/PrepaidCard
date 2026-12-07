@@ -331,7 +331,7 @@ async function userDetailPage(root, [id], stale) {
 }
 
 // ---------- real-name review ----------
-const KYC = { PENDING: ['待审核', 'warn'], APPROVED: ['已通过', 'ok'], REJECTED: ['已驳回', 'bad'] };
+const KYC = { PENDING: ['待审核', 'warn'], APPROVED: ['已通过', 'ok'], REJECTED: ['已驳回', 'bad'], REVOKED: ['已撤销', ''] };
 const ID_TYPE = { PASSPORT: '护照', ID_CARD: '身份证', DRIVERS_LICENSE: '驾照' };
 const DOC_KIND = { ID_FRONT: '证件正面', ID_BACK: '证件背面', SELFIE: '手持证件自拍', PROOF_OF_ADDRESS: '地址证明' };
 const holderText = (c) => html`<span class="code-chip">${c.provider}</span> ${c.type === 'INDIVIDUAL' ? '实名' : '不记名'}${c.type === 'DELEGATE' && c.upgradeRequestedAt ? '（升级审核中）' : ''} · ${c.status}${c.syncError ? html` <span class="small bad-text" title="${c.syncError}">同步失败</span>` : ''}`;
@@ -376,8 +376,12 @@ async function kycDetailPage(root, [id], stale) {
     <a class="back" href="#/kyc?status=PENDING">${raw(icons.back)}实名审核</a>
     <div class="page-head"><div><h1>${k.fullName}</h1><p class="sub row wrap">${pill(KYC[k.status])}<a href="#/users/${u.id}">${u.email}</a>
       <span class="muted small">提交于 ${fmtDate(k.createdAt)}</span></p></div>
-      ${k.status === 'PENDING' ? html`<div class="row wrap"><button class="btn danger" data-reject>驳回</button><button class="btn primary" data-approve>${raw(icons.check)}审核通过</button></div>` : ''}</div>
+      ${k.status === 'PENDING' ? html`<div class="row wrap"><button class="btn danger" data-reject>驳回</button><button class="btn primary" data-approve>${raw(icons.check)}审核通过</button></div>` : ''}
+      ${k.status === 'APPROVED' ? html`<div class="row wrap"><button class="btn danger" data-revoke>撤销实名</button></div>` : ''}</div>
     ${k.status === 'REJECTED' ? html`<div class="banner warn">${raw(icons.alert)}<div class="grow">已于 ${fmtDate(k.reviewedAt)} 驳回：${k.rejectReason}</div></div>` : ''}
+    ${k.status === 'REVOKED' ? html`<div class="banner warn">${raw(icons.alert)}<div class="grow">已于 ${fmtDate(k.reviewedAt)} 撤销：${k.rejectReason}。用户需要重新提交资料。</div></div>` : ''}
+    ${k.status === 'APPROVED' ? d.cardholders.filter((c) => c.syncError).map((c) => html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>同步到 ${c.provider} 失败</b><div class="small wrap">${c.syncError}</div>
+      <div class="small muted">资料有误（如邮编格式不对）时，可撤销实名让用户改正后重新提交。</div></div></div>`) : ''}
     <div class="grid-2">
       <div class="panel panel-pad"><h2>身份信息</h2><dl class="kv">
         <div><dt>姓名</dt><dd>${[i.name.firstName, i.name.middleName, i.name.lastName].filter(Boolean).join(' ')}</dd></div>
@@ -429,6 +433,12 @@ async function kycDetailPage(root, [id], stale) {
       syncToast(r.sync);
       rerender();
     } catch (e) { toast(e.message, 'error'); }
+  });
+  $('[data-revoke]', root)?.addEventListener('click', async () => {
+    const reason = await promptSheet({ title: '撤销实名', label: '撤销原因（用户可见）', placeholder: '如：邮编格式不正确，请修改地址后重新提交', submitLabel: '确认撤销', danger: true });
+    if (!reason) return;
+    const r = await guarded(() => adminApi('POST', `/kyc/${id}/revoke`, { reason }), '撤销实名需要二次验证').catch((e) => { toast(e.message, 'error'); return null; });
+    if (r) { toast('已撤销，用户可重新提交实名资料', 'success'); rerender(); }
   });
   $('[data-reject]', root)?.addEventListener('click', async () => {
     const reason = await promptSheet({ title: '驳回实名申请', label: '驳回原因（用户可见）', placeholder: '如：证件照片模糊，请重新拍摄', submitLabel: '确认驳回', danger: true });
@@ -1110,7 +1120,7 @@ async function emailsPage(root, _p, stale) {
 }
 
 const ACTION = {
-  'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.sync': '同步实名到渠道',
+  'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
   'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',

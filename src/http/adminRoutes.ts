@@ -183,6 +183,15 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     audit(req, 'kyc.reject', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
     return { submission: sub };
   });
+  app.post('/kyc/:id/revoke', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const body = z.object({ reason }).parse(req.body);
+    const sub = s.kyc.revoke(id, admin(req).id, body.reason);
+    s.cardholders.resetUpgrade(sub.userId);
+    audit(req, 'kyc.revoke', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
+    return { submission: sub };
+  });
   app.post('/users/:id/kyc-sync', async (req) => {
     const { id } = idParam.parse(req.params);
     const sync = await s.cardholders.syncIdentity(id);

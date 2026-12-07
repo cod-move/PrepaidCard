@@ -105,10 +105,10 @@ describe('Airwallex client', () => {
   it('marks 4xx as non-retryable and 5xx as retryable', async () => {
     let status = 400;
     const { impl } = fakeFetch((url) =>
-      url.endsWith('/login') ? { status: 201, body: { token: 't' } } : { status, body: { code: 'invalid_argument', message: 'bad' } },
+      url.endsWith('/login') ? { status: 201, body: { token: 't' } } : { status, body: { code: 'invalid_argument', message: 'bad', source: 'individual.address.postcode' } },
     );
     const a = adapter(impl);
-    await assert.rejects(a.getCard('x'), (e: unknown) => e instanceof ProviderError && !e.retryable && e.code === 'invalid_argument');
+    await assert.rejects(a.getCard('x'), (e: unknown) => e instanceof ProviderError && !e.retryable && e.code === 'invalid_argument' && e.message.endsWith('bad [field: individual.address.postcode]'));
     status = 503;
     await assert.rejects(a.getCard('x'), (e: unknown) => e instanceof ProviderError && e.retryable);
   });

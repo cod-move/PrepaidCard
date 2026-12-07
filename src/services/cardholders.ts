@@ -124,7 +124,7 @@ export class CardholderService {
     }
     if (ch.type === 'DELEGATE' && ch.upgradeRequestedAt) ch = await this.refresh(ch.id).catch(() => this.get(ch.id));
     if (ch.type === 'INDIVIDUAL') return ch;
-    if (ch.syncError) throw conflict('cardholder_upgrade_failed', `实名信息同步到发卡渠道失败，请联系客服处理（${ch.syncError.slice(0, 120)}）`);
+    if (ch.syncError) throw conflict('cardholder_upgrade_failed', `实名信息同步到发卡渠道失败，请联系客服处理（${ch.syncError.slice(0, 400)}）`);
     throw conflict('cardholder_upgrading', '实名信息正在同步到发卡渠道，审核通过后即可开实名卡，请稍后再试');
   }
 
@@ -151,6 +151,17 @@ export class CardholderService {
       }
     }
     return out;
+  }
+
+  /**
+   * After an approval is revoked: forget the pending upgrade and its error on the user's DELEGATE
+   * cardholders, so the next approval syncs from scratch. Cardholders already upgraded upstream stay
+   * INDIVIDUAL there (with the identity they were upgraded with).
+   */
+  resetUpgrade(userId: string): void {
+    this.db
+      .prepare(`UPDATE cardholders SET upgrade_requested_at = NULL, sync_error = NULL, updated_at = ? WHERE user_id = ? AND type = 'DELEGATE'`)
+      .run(nowIso(), userId);
   }
 
   get(id: string): Cardholder {

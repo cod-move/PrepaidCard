@@ -22,7 +22,7 @@ beforeEach(() => {
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'))),
+    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
   });
 });
 
@@ -174,6 +174,48 @@ describe('step-up before revealing card details', () => {
     assert.equal((await phone('POST', '/step-up/verify', { code: totpAt(setup.secret, currentStep()) })).json().error.code, 'invalid_code');
     assert.equal((await phone('POST', '/step-up/verify', { code: totpAt(setup.secret, currentStep() + 1) })).statusCode, 200);
     assert.equal((await phone('GET', `/cards/${card.id}/sensitive`)).statusCode, 200);
+  });
+});
+
+describe('step-up when email cannot be delivered', () => {
+  /** Production-like: no dev outbox, so undelivered mail is unreadable. */
+  function prodLike() {
+    const db = openDatabase(':memory:');
+    app = buildServer({
+      apiKey: 'k'.repeat(16),
+      logger: false,
+      webApp: { cookieSecure: false, devTools: false },
+      services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'))),
+    });
+  }
+
+  it('accepts the login password while no SMTP is configured, so an admin can save SMTP settings', async () => {
+    prodLike();
+    const a = await admin();
+    const smtp = { enabled: true, host: 'smtp.example.com', port: 465, secure: true, user: 'u', from: '' };
+    assert.equal((await a.c('POST', '/admin/settings/smtp', smtp)).json().error.code, 'step_up_required');
+    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_unavailable' });
+    assert.equal((await a.c('POST', '/step-up/verify', { password: 'wrong-pass1' })).json().error.code, 'invalid_password');
+    assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).statusCode, 200);
+    assert.equal((await a.c('POST', '/admin/settings/smtp', smtp)).statusCode, 200);
+  });
+
+  it('falls back to the password after a failed send, and refuses it while email works', async () => {
+    prodLike();
+    const a = await admin();
+    services.settings.set('smtp', { enabled: true, host: '127.0.0.1', port: 1, secure: false, user: '', from: '' }, null);
+    // SMTP is configured: the password is not accepted before a send has failed.
+    assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
+    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_failed' });
+    assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).statusCode, 200);
+  });
+
+  it('never offers the password to users with an authenticator', async () => {
+    prodLike();
+    const u = await register(false);
+    services.db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run('x', u.id);
+    assert.deepEqual((await u.c('POST', '/step-up/start')).json(), { method: 'totp' });
+    assert.equal((await u.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
   });
 });
 

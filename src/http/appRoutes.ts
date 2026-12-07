@@ -179,7 +179,12 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
 
   // ---------- second factor ----------
   app.post('/step-up/start', async (req) => s.auth.startStepUp(me(req)));
-  app.post('/step-up/verify', async (req) => s.auth.verifyStepUp(me(req), req.session!.token, code.parse(req.body).code));
+  app.post('/step-up/verify', async (req) => {
+    const body = z.union([code, z.object({ password: z.string().min(1, '请输入密码').max(128) })]).parse(req.body);
+    return 'password' in body
+      ? s.auth.verifyStepUpPassword(me(req), req.session!.token, body.password)
+      : s.auth.verifyStepUp(me(req), req.session!.token, body.code);
+  });
   app.post('/2fa/totp/setup', async (req) => {
     if (!isElevated(req)) throw stepUpRequired();
     return s.auth.beginTotpSetup(me(req));

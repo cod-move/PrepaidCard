@@ -61,7 +61,12 @@ export interface AuthDeps {
   /** e.g. http://localhost:3000 — used to build links in emails. */
   publicBaseUrl: string;
   appName?: string;
+  /** Dev tools on: mail that is not delivered can still be read in the local outbox, so email codes work. */
+  devOutbox?: boolean;
 }
+
+/** Why step-up falls back to the login password. */
+export type PasswordStepUpReason = 'mail_unavailable' | 'mail_failed';
 
 export interface SessionInfo {
   user: User;
@@ -201,18 +206,47 @@ export class AuthService {
 
   // ---------------- step-up (second factor) ----------------
 
-  async startStepUp(user: User): Promise<{ method: 'totp' } | { method: 'email'; destination: string }> {
+  /** Users whose step-up email just failed to send: they may use their password instead (until the time). */
+  private readonly mailFailedUntil = new Map<string, number>();
+
+  /**
+   * Without an authenticator, step-up needs an email code. When email cannot reach the user (no SMTP
+   * configured, or the send just failed) the login password is accepted instead; otherwise an admin
+   * could never get the code needed to save the SMTP settings in the first place.
+   */
+  passwordStepUp(user: User): PasswordStepUpReason | null {
+    if (user.totpEnabled) return null;
+    if (!this.d.mailer.delivers && !this.d.devOutbox) return 'mail_unavailable';
+    return (this.mailFailedUntil.get(user.id) ?? 0) > Date.now() ? 'mail_failed' : null;
+  }
+
+  async startStepUp(user: User): Promise<{ method: 'totp' } | { method: 'email'; destination: string } | { method: 'password'; reason: PasswordStepUpReason }> {
     if (user.totpEnabled) return { method: 'totp' };
+    if (!this.d.mailer.delivers && !this.d.devOutbox) return { method: 'password', reason: 'mail_unavailable' };
     this.d.limiter.hit(`stepup-send:${user.id}`, 5, 15 * MIN);
     const code = this.d.tokens.issueOtp(user.id, 'step_up', STEP_UP_CODE_TTL_MS);
-    await this.d.mailer.send({
+    const status = await this.d.mailer.send({
       to: user.email,
       userId: user.id,
       purpose: 'step_up',
       subject: `【${this.appName}】安全验证码 ${code}`,
       text: `你的安全验证码是：${code}\n\n10 分钟内有效。我们不会以任何方式向你索要验证码，请勿告诉他人。`,
     });
+    if (status === 'FAILED') {
+      this.mailFailedUntil.set(user.id, Date.now() + STEP_UP_CODE_TTL_MS);
+      return { method: 'password', reason: 'mail_failed' };
+    }
+    this.mailFailedUntil.delete(user.id);
     return { method: 'email', destination: maskEmail(user.email) };
+  }
+
+  /** Step-up with the login password; only while passwordStepUp() allows it. */
+  async verifyStepUpPassword(user: User, sessionToken: string, password: string): Promise<{ elevatedUntil: string }> {
+    this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
+    if (!this.passwordStepUp(user)) throw new AppError(400, 'password_step_up_unavailable', '请使用验证码完成验证');
+    const row = this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
+    if (!row?.password_hash || !(await verifyPassword(password, row.password_hash))) throw new AppError(400, 'invalid_password', '密码错误');
+    return this.elevate(sessionToken);
   }
 
   /** Verifies the second factor and elevates the current session for STEP_UP_TTL_MS. */

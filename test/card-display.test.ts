@@ -23,7 +23,7 @@ function setup(secureFrame: boolean) {
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([mock], 'mock'))),
+    services: () => (services = buildServices(db, new ProviderRegistry([mock], 'mock'), undefined, { enableDevTools: true })),
   });
 }
 

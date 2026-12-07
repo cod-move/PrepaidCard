@@ -127,22 +127,27 @@ ${nowIso()}` });
       .run(id, msg.userId ?? null, msg.to, msg.purpose, msg.subject, body, status, error, nowIso());
   }
 
-  /** Never throws: a failed delivery is recorded and logged; callers must not leak whether it worked. */
-  async send(msg: MailMessage): Promise<void> {
+  /**
+   * Never throws: a failed delivery is recorded and logged; callers must not leak whether it worked.
+   * Resolves to the outbox status (LOGGED = no SMTP, kept in the outbox only).
+   */
+  async send(msg: MailMessage): Promise<OutboxEntry['status']> {
     const id = randomUUID();
     const insert = (status: OutboxEntry['status'], error: string | null, body: string | null) => this.record(id, msg, status, error, body);
     const t = this.current();
     if (!t) {
       insert('LOGGED', null, msg.text);
       this.log.info({ to: msg.to, purpose: msg.purpose }, 'email logged to outbox (no SMTP configured)');
-      return;
+      return 'LOGGED';
     }
     try {
       await t.transport.sendMail({ from: t.from, to: msg.to, subject: msg.subject, text: msg.text });
       insert('SENT', null, null);
+      return 'SENT';
     } catch (err) {
       insert('FAILED', String(err instanceof Error ? err.message : err).slice(0, 500), null);
       this.log.error({ err, to: msg.to, purpose: msg.purpose }, 'email delivery failed');
+      return 'FAILED';
     }
   }
 

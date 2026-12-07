@@ -110,7 +110,7 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
   const mailer = new Mailer(db, { smtpUrl: o.smtpUrl, from: o.mailFrom, logger, settings });
   const auth = new AuthService({
     db, users, tokens: new TokenService(db), mailer, box, limiter: new RateLimiter(),
-    publicBaseUrl: o.publicBaseUrl, appName: o.appName,
+    publicBaseUrl: o.publicBaseUrl, appName: o.appName, devOutbox: o.enableDevTools,
   });
   const devtools = new DevToolsService(providers, cards, transactions, wallet);
   const admin = new AdminService(db, wallet);

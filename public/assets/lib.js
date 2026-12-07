@@ -201,6 +201,7 @@ export function confirmSheet({ title, message, confirmLabel = '确定', danger =
  */
 export async function stepUp(reason = '为保障账户安全，请完成二次验证') {
   const start = await api('POST', '/step-up/start');
+  if (start.method === 'password') return passwordStepUp(reason, start.reason);
   return new Promise((resolve) => {
     let ok = false;
     const totp = start.method === 'totp';
@@ -225,6 +226,28 @@ export async function stepUp(reason = '为保障账户安全，请完成二次�
     const resend = dlg.querySelector('[data-resend]');
     resend?.addEventListener('click', () => withBusy(resend, async () => { await api('POST', '/step-up/start'); toast('验证码已重新发送', 'success'); }));
     dlg.querySelector('[data-outbox]')?.addEventListener('click', () => openOutbox());
+    dlg.addEventListener('close', () => resolve(ok));
+  });
+}
+
+/** Email can't reach the user (no SMTP / send failed) and no authenticator: confirm with the login password. */
+function passwordStepUp(reason, why) {
+  return new Promise((resolve) => {
+    let ok = false;
+    const dlg = openSheet({
+      title: '安全验证',
+      submitLabel: '验证',
+      body: html`<div class="form">
+        <div class="banner info small">${raw(icons.lock)}<div class="grow">${reason}</div></div>
+        <p class="muted small">${why === 'mail_failed' ? '验证码邮件发送失败，' : '平台暂未配置发信（SMTP），'}请输入登录密码完成验证。建议在"我的 → 账户安全"开启身份验证器，之后用动态码验证。</p>
+        <label class="field"><span>登录密码</span><input class="input" type="password" name="password" autocomplete="current-password" autofocus></label>
+      </div>`,
+      async onSubmit(form) {
+        if (!form.password.value) throw new Error('请输入密码');
+        await api('POST', '/step-up/verify', { password: form.password.value });
+        ok = true;
+      },
+    });
     dlg.addEventListener('close', () => resolve(ok));
   });
 }

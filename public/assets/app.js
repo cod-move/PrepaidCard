@@ -1093,7 +1093,7 @@ function openKycSheet() {
       <label class="field"><span>地址</span><input class="input" name="line1" autocomplete="address-line1" required placeholder="街道、门牌号"></label>
       <div class="fields-2">
         <label class="field"><span>城市</span><input class="input" name="city" autocomplete="address-level2" required></label>
-        <label class="field"><span>州/省（可选）</span><input class="input" name="state" autocomplete="address-level1"></label>
+        <label class="field" data-state-field hidden><span>州/省</span><select class="input" name="state" autocomplete="address-level1"></select></label>
       </div>
       <div class="fields-2">
         <label class="field"><span>邮编</span><input class="input" name="postcode" autocomplete="postal-code" required></label>
@@ -1119,6 +1119,16 @@ function openKycSheet() {
     </div>`,
     onOpen(dlg) {
       const form = dlg.querySelector('form');
+      // State: a list of codes for countries that use them (the issuer validates the code); none otherwise.
+      let states = {};
+      const syncState = () => {
+        const list = states[form.country.value];
+        const field = $('[data-state-field]', dlg);
+        field.hidden = !list;
+        form.state.innerHTML = list ? String(html`<option value="">请选择</option>${list.map((s) => html`<option value="${s.code}">${s.zh} · ${s.name} (${s.code})</option>`)}`) : '';
+      };
+      form.country.addEventListener('change', syncState);
+      api('GET', '/regions').then((r) => { states = r.states; syncState(); }).catch(() => {});
       const syncBack = () => { $('[data-doc="ID_BACK"]', dlg).hidden = form.idType.value === 'PASSPORT'; };
       form.idType.addEventListener('change', syncBack);
       syncBack();
@@ -1149,6 +1159,7 @@ function openKycSheet() {
     async onSubmit(form) {
       const v = (n) => form[n].value.trim();
       for (const n of ['firstName', 'lastName', 'dob', 'line1', 'city', 'postcode', 'idNumber', 'idExpiry']) if (!v(n)) throw new Error('请填写所有必填项');
+      if (!$('[data-state-field]', form).hidden && !form.state.value) throw new Error('请选择州/省');
       if (!/^[A-Za-z][A-Za-z .'-]*$/.test(v('firstName')) || !/^[A-Za-z][A-Za-z .'-]*$/.test(v('lastName'))) throw new Error('姓名请使用英文字母');
       const idType = form.idType.value;
       const needed = idType === 'PASSPORT' ? ['ID_FRONT', 'SELFIE'] : ['ID_FRONT', 'ID_BACK', 'SELFIE'];

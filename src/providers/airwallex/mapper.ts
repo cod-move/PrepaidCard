@@ -2,6 +2,7 @@
 // Field names follow https://www.airwallex.com/docs/api/issuing/cardholders and /issuing/cards.
 
 import { toMajor, toMinor } from '../../domain/money.ts';
+import { upstreamState } from '../../domain/regions.ts';
 import {
   CARD_STATUSES,
   CARDHOLDER_STATUSES,
@@ -82,7 +83,8 @@ export function mapCardStatus(raw: string): CardStatus {
 // ---------- requests ----------
 
 function address(a: Address): AwxAddress {
-  return { line1: a.line1, line2: a.line2, city: a.city, state: a.state, postcode: a.postcode, country: a.country };
+  // Airwallex wants a subdivision code (CA, NSW…); names are mapped, countries without states send none.
+  return { line1: a.line1, line2: a.line2, city: a.city, state: upstreamState(a.country, a.state), postcode: a.postcode, country: a.country };
 }
 
 function name(n: PersonName) {

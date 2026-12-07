@@ -13,6 +13,7 @@ import type { Card } from '../services/cards.ts';
 import { productAllows, type CardProduct } from '../services/fees.ts';
 import type { User } from '../services/users.ts';
 import { KYC_DOC_KINDS } from '../services/kyc.ts';
+import { hasStates, stateCode, STATES } from '../domain/regions.ts';
 import { cardholderIdentity, country, currency, date, minor } from './routes.ts';
 
 export const SESSION_COOKIE = 'vc_session';
@@ -217,9 +218,20 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   // Real-name verification (optional, platform-level): reviewed by staff, then pushed to every channel.
   // Until approved, cards are non-personalized.
   app.get('/kyc', async (req) => s.kyc.state(me(req).id));
+  /** State / province choices per country for the address form; other countries take no state. */
+  app.get('/regions', async () => ({ states: STATES }));
   app.post('/kyc', { bodyLimit: KYC_BODY_LIMIT }, async (req, reply) => {
     const user = verified(req);
     const { documents, ...identity } = kycSubmission.parse(req.body);
+    // Store the state as the code the issuer expects; countries without a list keep none.
+    const addr = identity.address;
+    if (hasStates(addr.country)) {
+      const code = stateCode(addr.country, addr.state);
+      if (!code) throw new AppError(400, 'invalid_state', '请选择正确的州/省');
+      addr.state = code;
+    } else {
+      delete addr.state;
+    }
     if (identity.identification.expiryDate <= new Date().toISOString().slice(0, 10)) throw new AppError(400, 'kyc_document_expired', '证件已过期');
     s.kyc.submit(user.id, identity, documents.map((d) => ({ kind: d.kind, data: Buffer.from(d.data, 'base64') })));
     return reply.status(201).send(s.kyc.state(user.id));

@@ -67,7 +67,7 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]).
 
 const kycBody = (over: Record<string, unknown> = {}) => ({
   name: { firstName: 'San', lastName: 'Zhang' }, dateOfBirth: '1990-02-03', nationality: 'US',
-  address: { line1: '1 Main St', city: 'NYC', postcode: '10001', country: 'US' },
+  address: { line1: '1 Main St', city: 'NYC', state: 'NY', postcode: '10001', country: 'US' },
   identification: { type: 'ID_CARD', number: 'X1234567', country: 'US', expiryDate: '2099-01-01' },
   documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'ID_BACK', data: PNG }, { kind: 'SELFIE', data: JPEG }],
   screeningConsent: true,
@@ -190,6 +190,22 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
   });
 
+  it('stores the address state as a code and requires one where the country has states', async () => {
+    const { c } = await signedUp();
+    const addr = (over: Record<string, unknown>) => ({ address: { line1: '1 Main St', city: 'X', postcode: '10001', country: 'US', ...over } });
+    assert.equal((await c('POST', '/kyc', kycBody(addr({ state: undefined })))).json().error.code, 'invalid_state');
+    assert.equal((await c('POST', '/kyc', kycBody(addr({ state: 'Atlantis' })))).json().error.code, 'invalid_state');
+    assert.equal((await c('POST', '/kyc', kycBody(addr({ state: 'new york' })))).statusCode, 201);
+    const sub = services.kyc.latest((await c('GET', '/me')).json().user.id)!;
+    assert.equal(services.kyc.identity(sub.id).address.state, 'NY');
+    assert.ok((await c('GET', '/regions')).json().states.AU.some((s: { code: string }) => s.code === 'NSW'));
+
+    const other = await signedUp();
+    assert.equal((await other.c('POST', '/kyc', kycBody({ address: { line1: '1 Rd', city: 'HK', state: '九龙', postcode: '000000', country: 'HK' } }))).statusCode, 201);
+    const sub2 = services.kyc.latest((await other.c('GET', '/me')).json().user.id)!;
+    assert.equal(services.kyc.identity(sub2.id).address.state, undefined, 'no state for countries without a list');
+  });
+
   it('validates identity and documents', async () => {
     const { c } = await signedUp();
     const code = async (b: unknown) => (await c('POST', '/kyc', b)).json().error.code;
@@ -261,7 +277,7 @@ describe('non-personalized by default, platform-level real-name verification', (
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
-    await c('POST', '/kyc', kycBody({ address: { line1: '1 Main St', city: 'NYC', postcode: 'bad', country: 'US' } }));
+    await c('POST', '/kyc', kycBody({ address: { line1: '1 Main St', city: 'NYC', state: 'NY', postcode: 'bad', country: 'US' } }));
     const admin = await signedUp();
     const adminId = (services.db.prepare('SELECT id FROM users WHERE email = ?').get(admin.email) as { id: string }).id;
     services.users.setRole(adminId, 'admin');

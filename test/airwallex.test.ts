@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
-import { toCreateCardBody, toCreateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
+import { toCreateCardBody, toCreateCardholderBody, toUpdateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
+import { stateCode } from '../src/domain/regions.ts';
 import { signAirwallexWebhook } from '../src/providers/airwallex/webhook.ts';
 import { ProviderError, WebhookVerificationError } from '../src/providers/types.ts';
 
@@ -81,6 +82,27 @@ describe('Airwallex mapper', () => {
   it('handles zero-decimal currencies', () => {
     const r = fromRemainingLimits({ currency: 'JPY', limits: [{ interval: 'ALL_TIME', amount: 1000, remaining: 250 }] });
     assert.deepEqual(r.limits[0], { interval: 'ALL_TIME', amount: 1000, remaining: 250 });
+  });
+});
+
+describe('address state codes', () => {
+  it('resolves codes, prefixed codes, English and Chinese names', () => {
+    assert.equal(stateCode('US', 'ca'), 'CA');
+    assert.equal(stateCode('US', 'US-NY'), 'NY');
+    assert.equal(stateCode('US', 'new  york'), 'NY');
+    assert.equal(stateCode('US', '加利福尼亚州'), 'CA');
+    assert.equal(stateCode('AU', 'New South Wales'), 'NSW');
+    assert.equal(stateCode('CA', '安大略省'), 'ON');
+    assert.equal(stateCode('US', 'Atlantis'), undefined);
+    assert.equal(stateCode('HK', 'Kowloon'), undefined);
+  });
+
+  it('sends Airwallex a state code, and no state for countries without one', () => {
+    const body = (address: { line1: string; city: string; state?: string; postcode: string; country: string }) =>
+      (toUpdateCardholderBody({ type: 'INDIVIDUAL', address }).individual as { address: { state?: string } }).address.state;
+    assert.equal(body({ line1: '1 St', city: 'LA', state: 'California', postcode: '90001', country: 'US' }), 'CA');
+    assert.equal(body({ line1: '1 St', city: 'HK', state: '九龙', postcode: '000000', country: 'HK' }), undefined);
+    assert.equal(body({ line1: '1 St', city: 'X', state: 'Nowhere', postcode: '1', country: 'US' }), 'Nowhere', 'unknown: sent as typed, the upstream names the field');
   });
 });
 

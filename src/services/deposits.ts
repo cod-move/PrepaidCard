@@ -81,6 +81,8 @@ export interface DepositServiceOptions {
   publicBaseUrl: string;
   appName: string;
   fees?: FeeService;
+  /** Wallet currencies the platform offers for top-up; intersected with what the gateway supports. */
+  currencies?: () => readonly string[];
   logger?: { info: (obj: object, msg: string) => void; warn: (obj: object, msg: string) => void };
 }
 
@@ -91,6 +93,7 @@ export class DepositService {
   private readonly publicBaseUrl: string;
   private readonly appName: string;
   private readonly fees: FeeService | undefined;
+  private readonly allowed: (() => readonly string[]) | undefined;
   private readonly log: NonNullable<DepositServiceOptions['logger']>;
 
   constructor(db: Db, wallet: WalletService, opts: DepositServiceOptions) {
@@ -100,6 +103,7 @@ export class DepositService {
     this.publicBaseUrl = opts.publicBaseUrl;
     this.appName = opts.appName;
     this.fees = opts.fees;
+    this.allowed = opts.currencies;
     this.log = opts.logger ?? { info: () => {}, warn: () => {} };
   }
 
@@ -117,8 +121,19 @@ export class DepositService {
   /** What the user-facing top-up form needs. */
   options(): { available: boolean; gateway: string | null; label: string | null; currencies: string[]; minAmount: number; maxAmount: number } {
     const g = this.active();
-    if (!g) return { available: false, gateway: null, label: null, currencies: [], minAmount: 0, maxAmount: 0 };
-    return { available: true, gateway: g.name, label: g.label, ...g.limits() };
+    const off = { available: false, gateway: null, label: null, currencies: [], minAmount: 0, maxAmount: 0 };
+    if (!g) return off;
+    const lim = g.limits();
+    const allowed = this.allowed?.();
+    const currencies = allowed ? allowed.filter((c) => lim.currencies.includes(c)) : lim.currencies;
+    if (!currencies.length) return { ...off, gateway: g.name, label: g.label };
+    return { available: true, gateway: g.name, label: g.label, ...lim, currencies };
+  }
+
+  /** For the admin console: the configured top-up currencies and what the active gateway can take. */
+  currencySupport(): { configured: string[]; gateway: string | null; gatewaySupports: string[] } {
+    const g = this.active();
+    return { configured: [...(this.allowed?.() ?? [])], gateway: g?.name ?? null, gatewaySupports: g ? [...g.limits().currencies] : [] };
   }
 
   notifyUrl(gateway: string): string {
@@ -136,7 +151,7 @@ export class DepositService {
     const g = this.active();
     if (!g) throw new AppError(503, 'deposit_unavailable', '充值暂未开放');
     const cur = currency.toUpperCase();
-    const lim = g.limits();
+    const lim = this.options();
     if (!lim.currencies.includes(cur)) throw new AppError(400, 'currency_unsupported', `暂不支持 ${cur} 充值`);
     if (!Number.isSafeInteger(credit) || credit < lim.minAmount || credit > lim.maxAmount) {
       throw new AppError(400, 'amount_out_of_range', '到账金额超出允许范围');

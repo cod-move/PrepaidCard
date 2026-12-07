@@ -8,7 +8,7 @@ import { AppError } from '../errors.ts';
 import type { User } from '../services/users.ts';
 import { isElevated, sessionHook, stepUpRequired } from './appRoutes.ts';
 import { currency } from './routes.ts';
-import { amountRangeSchema, bepusdtSchema, cardLimitSchema, smtpSchema } from '../services/settings.ts';
+import { amountRangeSchema, bepusdtSchema, cardLimitSchema, currencySettingsSchema, PLATFORM_CURRENCIES, smtpSchema } from '../services/settings.ts';
 import { CHANNEL_TYPES } from '../services/channels.ts';
 import { CARD_TYPES, FEE_KINDS, type CardProduct } from '../services/fees.ts';
 
@@ -353,6 +353,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     cards: s.settings.view('cards'),
     bepusdt: { ...s.settings.view('bepusdt'), notifyUrl: s.deposits.notifyUrl('bepusdt') },
     deposits: s.deposits.options(),
+    currencies: { card: s.settings.get('currencies').card, ...s.deposits.currencySupport(), choices: PLATFORM_CURRENCIES, updatedAt: s.settings.updatedAt('currencies') },
   });
   app.get('/settings', async () => settingsView());
   // Secret fields: omit to keep, '' to clear. They never appear in responses or the audit log.
@@ -384,6 +385,13 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const body = cardLimitSchema.parse(req.body);
     s.settings.set('cards', body, admin(req).id);
     audit(req, 'settings.cards', { type: 'settings', id: 'cards' }, body);
+    return settingsView();
+  });
+  app.post('/settings/currencies', async (req) => {
+    elevated(req);
+    const body = currencySettingsSchema.parse(req.body);
+    s.settings.set('currencies', body, admin(req).id);
+    audit(req, 'settings.currencies', { type: 'settings', id: 'currencies' }, body);
     return settingsView();
   });
   app.post('/settings/bepusdt', async (req) => {

@@ -4,6 +4,7 @@
 import { WebhookVerificationError } from '../providers/types.ts';
 import type { CreatedPayment, CreatePaymentInput, GatewayLimits, GatewayNotification, PaymentGateway } from './types.ts';
 import { toMajor } from '../domain/money.ts';
+import { PLATFORM_CURRENCIES } from '../services/settings.ts';
 
 export class MockGateway implements PaymentGateway {
   readonly name = 'mock';
@@ -15,7 +16,7 @@ export class MockGateway implements PaymentGateway {
   }
 
   limits(): GatewayLimits {
-    return { currencies: ['USD', 'EUR', 'GBP'], minAmount: 100, maxAmount: 100_000_000 };
+    return { currencies: [...PLATFORM_CURRENCIES], minAmount: 100, maxAmount: 100_000_000 };
   }
 
   async createPayment(input: CreatePaymentInput): Promise<CreatedPayment> {

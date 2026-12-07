@@ -75,7 +75,7 @@ npm run typecheck
 
 签名算法按 BEpusdt 源码（`utils.EpusdtSign`）实现：去掉 `signature` 和空值（`0` 保留），按键名排序拼 `k=v&...`，末尾直接拼对接令牌，取 MD5 小写。
 
-配置在后台"系统设置 → 支付网关 · BEpusdt"：API 地址、对接令牌（加密存储）、收款币种/网络（如 `usdt.trc20`）、可充值的钱包币种、单笔上下限、订单有效期、可选的强制汇率。回调地址由 `PUBLIC_BASE_URL` 决定，**BEpusdt 必须能访问到它**，本地联调需要公网地址或内网穿透。
+配置在后台"系统设置 → 支付网关 · BEpusdt"：API 地址、对接令牌（加密存储）、收款币种/网络（如 `usdt.trc20`）、单笔到账金额上下限、订单有效期、可选的强制汇率。回调地址由 `PUBLIC_BASE_URL` 决定，**BEpusdt 必须能访问到它**，本地联调需要公网地址或内网穿透。可充值的币种在"系统设置 → 币种"里选，BEpusdt 只能为 USD、EUR、GBP 计价，其它币种不会出现在充值页。
 
 ## 不记名卡与实名认证（平台级 KYC）
 
@@ -98,6 +98,7 @@ npm run typecheck
 
 - **Airwallex（默认 `AIRWALLEX_CARD_DETAILS=iframe`）**：服务端调用 `POST /api/v1/issuing/pantokens/create` 拿一个 1 分钟有效的令牌，前端用 iframe 加载 `https://airwallex.com/issuing/pci/v2/{card_id}/details#{token…}`，卡号由 Airwallex 页面直接渲染，**本平台不经手、不保存，不进入 PCI DSS 范围**。前端只接收来自该 iframe 精确来源的 postMessage（`loaded / resize / error`），30 秒后移除 iframe。CSP 的 `frame-src` 按渠道自动放行。需要 Airwallex 客户经理开通 PAN delegation。
 - **`AIRWALLEX_CARD_DETAILS=api`**：走 `GET /issuing/cards/{id}/details`，卡号经过本服务器（不落库、不记日志、`no-store`），只有平台自身通过 PCI DSS 才能用。iframe 模式下这个接口在适配器层被禁用。
+- **查看卡号报 502**：表示 Airwallex 拒绝了 `pantokens/create`，常见原因是账户没开通 PAN delegation，或 API Key 没有 Issuing 卡片权限。弹出的错误信息就是 Airwallex 返回的原文，服务器日志里有对应的 `upstream error` 记录。
 - **本地模拟渠道**：开启开发工具时，模拟渠道用本站的 `/dev/mock-pci.html` 模仿上述 iframe 流程（令牌一次性、1 分钟有效）；关闭开发工具时 `/dev/*` 一律 404。
 - 运营方 API `/v1/cards/:id/sensitive` 返回同样的结构：`{ mode: 'iframe', url, messagePrefix, expiresAt }` 或 `{ mode: 'direct', pan, cvv, … }`。
 
@@ -117,7 +118,7 @@ npm run typecheck
 - **充值订单**：按状态 / 邮箱 / 订单号 / 交易哈希查找，人工确认到账
 - **渠道管理**：查看所有上游渠道（能力、Webhook / 远程授权地址、持卡人 / 卡 / 产品数量），新增 Airwallex 渠道（沙箱 / 生产，密钥加密存储，留空表示不修改），开关一次性卡，测试连接，设为默认，停用（需填写原因）、删除（仍有持卡人、卡或产品时不允许）。`.env` 里配置的渠道只读，只能停用、改显示名或开关一次性卡
 - **产品与费率**：卡产品（BIN）管理，选择发卡渠道，单独设置开卡费 / 一次性卡开卡费 / 换汇费；全局开卡费 / 一次性卡开卡费 / 充值费 / 换汇费规则
-- **系统设置**：SMTP（含发送测试邮件）、普通卡 / 一次性卡的默认开卡数量上限和默认开卡额度、BEpusdt 支付网关。密码和令牌用 `APP_SECRET` 加密存储，保存后不再显示，也不写入审计日志
+- **系统设置**：SMTP（含发送测试邮件）、开卡币种和充值币种、普通卡 / 一次性卡的默认开卡数量上限和默认开卡额度、BEpusdt 支付网关。密码和令牌用 `APP_SECRET` 加密存储，保存后不再显示，也不写入审计日志
 - **邮件**：发送记录与状态（**不显示正文和验证码**，防止管理员借此接管用户账户）
 - **审计日志**：所有后台写操作（操作人、对象、详情、IP）
 

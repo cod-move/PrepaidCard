@@ -951,13 +951,14 @@ const TRADE_TYPES = [
   ['usdc.polygon', 'USDC · Polygon'], ['usdc.arbitrum', 'USDC · Arbitrum One'], ['usdc.solana', 'USDC · Solana'], ['usdc.base', 'USDC · Base'],
   ['usdc.aptos', 'USDC · Aptos'], ['usdc.xlayer', 'USDC · X Layer'], ['tron.trx', 'TRX'], ['ethereum.eth', 'ETH'], ['bsc.bnb', 'BNB'], ['ton.gram', 'TON'],
 ];
-const PAY_CURRENCIES = ['USD', 'EUR', 'GBP'];
 const major = (minor) => (minor / 100).toFixed(2);
 
 async function settingsPage(root, _p, stale) {
   const st = await adminApi('GET', '/settings');
   if (stale()) return;
-  const { smtp, cards, bepusdt: b, deposits } = st;
+  const { smtp, cards, bepusdt: b, deposits, currencies: cu } = st;
+  const GATEWAY_NAME = { bepusdt: 'BEpusdt', mock: '模拟支付' };
+  const curBoxes = (name, selected, note) => html`<div class="row wrap">${cu.choices.map((c) => html`<label class="check"><input type="checkbox" name="${name}" value="${c}" ${selected.includes(c) ? 'checked' : ''}> ${c}${note?.(c) ?? ''}</label>`)}</div>`;
   root.innerHTML = String(html`
     <div class="page-head"><div><h1>系统设置</h1><p class="sub muted small">保存前需要二次验证；密码和令牌加密存储，保存后不再显示。</p></div></div>
     <div class="stack">
@@ -980,6 +981,15 @@ async function settingsPage(root, _p, stale) {
         <label class="field"><span>发件人</span><input class="input" name="from" value="${smtp.from}" placeholder="VCard &lt;no-reply@example.com&gt;"></label>
         <div class="row wrap"><button class="btn primary" type="submit">保存</button><button class="btn" type="button" data-smtp-test>${raw(icons.mail)}发送测试邮件</button>
           ${smtp.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(smtp.updatedAt)}</span>` : ''}</div>
+      </form>
+
+      <form class="panel panel-pad form" data-currencies>
+        <h2>币种</h2>
+        <p class="small muted">用户开卡和钱包充值可选的币种。关闭某个币种不影响已有的卡和余额。</p>
+        <div class="field"><span>开卡币种</span>${curBoxes('card', cu.card)}</div>
+        <div class="field"><span>充值币种</span>${curBoxes('deposit', cu.configured, (c) => (cu.gateway && !cu.gatewaySupports.includes(c) ? html` <small class="muted">（${GATEWAY_NAME[cu.gateway] ?? cu.gateway} 不支持）</small>` : ''))}
+          <small class="muted">${cu.gateway ? `当前支付网关：${GATEWAY_NAME[cu.gateway] ?? cu.gateway}，支持 ${cu.gatewaySupports.join(' / ')}；网关不支持的币种不会出现在充值页。` : '当前没有启用的支付网关。'}充值币种最好也开放开卡，否则充进来的余额无法用于开卡。</small></div>
+        <div class="row wrap"><button class="btn primary" type="submit">保存</button>${cu.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(cu.updatedAt)}</span>` : ''}</div>
       </form>
 
       <form class="panel panel-pad form" data-cards>
@@ -1008,11 +1018,10 @@ async function settingsPage(root, _p, stale) {
           <label class="field"><span>收款币种 / 网络</span><select class="input" name="tradeType">${TRADE_TYPES.map(([v, l]) => html`<option value="${v}" ${b.tradeType === v ? 'selected' : ''}>${l}</option>`)}</select></label>
           <label class="field"><span>订单有效期（秒，≥120）</span><input class="input" name="timeout" inputmode="numeric" value="${b.timeout}"></label>
         </div>
-        <div class="field"><span>可充值的钱包币种</span><div class="row wrap">${PAY_CURRENCIES.map((c) => html`<label class="check"><input type="checkbox" name="cur" value="${c}" ${b.currencies.includes(c) ? 'checked' : ''}> ${c}</label>`)}</div></div>
         <div class="fields-2">
           <div class="fields-2">
-            <label class="field"><span>单笔最小</span><input class="input" name="min" inputmode="decimal" value="${major(b.minAmount)}"></label>
-            <label class="field"><span>单笔最大</span><input class="input" name="max" inputmode="decimal" value="${major(b.maxAmount)}"></label>
+            <label class="field"><span>单笔最小到账</span><input class="input" name="min" inputmode="decimal" value="${major(b.minAmount)}"></label>
+            <label class="field"><span>单笔最大到账</span><input class="input" name="max" inputmode="decimal" value="${major(b.maxAmount)}"></label>
           </div>
           <label class="field"><span>汇率（可空）</span><input class="input" name="rate" value="${b.rate}" placeholder="留空用网关汇率；如 ~1.02 表示上浮 2%"></label>
         </div>
@@ -1050,6 +1059,16 @@ async function settingsPage(root, _p, stale) {
       toast('测试邮件已发送', 'success');
     },
   }));
+  const cuf = $('[data-currencies]', root);
+  cuf.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const pick = (n) => $$(`input[name=${n}]:checked`, cuf).map((i) => i.value);
+    const card = pick('card');
+    const deposit = pick('deposit');
+    if (!card.length) return toast('至少开放一个开卡币种', 'error');
+    if (!deposit.length) return toast('至少开放一个充值币种', 'error');
+    save(cuf, '/settings/currencies', { card, deposit }).catch((ex) => toast(ex.message, 'error'));
+  });
   const cf = $('[data-cards]', root);
   cf.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1066,14 +1085,12 @@ async function settingsPage(root, _p, stale) {
   const bf = $('[data-bep]', root);
   bf.addEventListener('submit', (e) => {
     e.preventDefault();
-    const currencies = $$('input[name=cur]:checked', bf).map((i) => i.value);
-    if (!currencies.length) return toast('至少选择一个币种', 'error');
     const minAmount = toMinor(bf.min.value, 'USD');
     const maxAmount = toMinor(bf.max.value, 'USD');
     if (!(minAmount > 0) || !(maxAmount > 0)) return toast('请填写有效的金额范围', 'error');
     save(bf, '/settings/bepusdt', {
       enabled: bf.enabled.checked, baseUrl: bf.baseUrl.value.trim(), tradeType: bf.tradeType.value, timeout: Number(bf.timeout.value),
-      currencies, minAmount, maxAmount, rate: bf.rate.value.trim(), ...(bf.token.value ? { token: bf.token.value } : {}),
+      currencies: b.currencies, minAmount, maxAmount, rate: bf.rate.value.trim(), ...(bf.token.value ? { token: bf.token.value } : {}),
     }).catch((ex) => toast(ex.message, 'error'));
   });
 }
@@ -1096,7 +1113,7 @@ const ACTION = {
   'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
-  'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt',
+  'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.currencies': '修改币种',
   'channel.create': '新增渠道', 'channel.update': '修改渠道', 'channel.enable': '启用渠道', 'channel.disable': '停用渠道', 'channel.default': '设置默认渠道', 'channel.delete': '删除渠道',
 };
 

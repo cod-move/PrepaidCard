@@ -187,6 +187,36 @@ describe('card limits', () => {
   });
 });
 
+describe('currency settings', () => {
+  it('limits card and top-up currencies; top-up is further limited by the gateway', async () => {
+    const a = await admin();
+    const u = await register();
+    // Defaults: all platform currencies for cards; the dev mock gateway takes USD top-ups.
+    const me0 = (await u.c('GET', '/me')).json();
+    assert.deepEqual(me0.currencies, { card: ['USD', 'EUR', 'GBP', 'HKD', 'SGD', 'AUD'], deposit: ['USD'] });
+
+    assert.equal((await a.c('POST', '/admin/settings/currencies', { card: [], deposit: ['USD'] })).statusCode, 400);
+    const saved = await a.c('POST', '/admin/settings/currencies', { card: ['USD', 'HKD'], deposit: ['USD', 'HKD'] });
+    assert.equal(saved.statusCode, 200, saved.body);
+    assert.deepEqual(saved.json().currencies.card, ['USD', 'HKD']);
+    assert.deepEqual((await u.c('GET', '/me')).json().currencies, { card: ['USD', 'HKD'], deposit: ['USD', 'HKD'] });
+
+    await u.c('POST', '/dev/deposit', { currency: 'EUR', amount: 10_000 });
+    const eur = await u.c('POST', '/cards', { currency: 'EUR', amount: 100 });
+    assert.equal(eur.json().error.code, 'currency_unsupported');
+    assert.equal((await u.c('POST', '/deposits', { currency: 'EUR', amount: 1_000 })).json().error.code, 'currency_unsupported');
+    assert.equal((await u.c('POST', '/deposits', { currency: 'HKD', amount: 1_000 })).statusCode, 201);
+
+    // BEpusdt cannot price HKD: it is dropped from the top-up options while BEpusdt is the gateway.
+    const cfg = { enabled: true, baseUrl: fakeUrl, token: TOKEN, tradeType: 'usdt.trc20', timeout: 1200, rate: '', minAmount: 500, maxAmount: 100_000 };
+    assert.equal((await a.c('POST', '/admin/settings/bepusdt', cfg)).statusCode, 200);
+    const view = (await a.c('GET', '/admin/settings')).json().currencies;
+    assert.equal(view.gateway, 'bepusdt');
+    assert.ok(!view.gatewaySupports.includes('HKD'));
+    assert.deepEqual((await u.c('GET', '/deposits/options')).json().currencies, ['USD']);
+  });
+});
+
 describe('BEpusdt top-up', () => {
   async function setup() {
     const a = await admin();

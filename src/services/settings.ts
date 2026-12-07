@@ -75,10 +75,21 @@ export const channelSettingsSchema = z.object({
   defaultChannel: z.string().max(40).default(''),
 });
 
-const SCHEMAS = { smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, channels: channelSettingsSchema } as const;
+/** Currencies the platform can offer for cards and wallets (all have 2 decimals). */
+export const PLATFORM_CURRENCIES = ['USD', 'EUR', 'GBP', 'HKD', 'SGD', 'AUD'] as const;
+
+export const currencySettingsSchema = z.object({
+  /** Currencies users may open cards in. */
+  card: z.array(z.enum(PLATFORM_CURRENCIES)).min(1, '至少开放一个开卡币种').default([...PLATFORM_CURRENCIES]),
+  /** Wallet currencies users may top up (further limited to what the active gateway supports). */
+  deposit: z.array(z.enum(PLATFORM_CURRENCIES)).min(1, '至少开放一个充值币种').default(['USD']),
+});
+export type CurrencySettings = z.output<typeof currencySettingsSchema>;
+
+const SCHEMAS = { smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, channels: channelSettingsSchema, currencies: currencySettingsSchema } as const;
 type Key = keyof typeof SCHEMAS;
 type ValueOf<K extends Key> = z.output<(typeof SCHEMAS)[K]>;
-const SECRET_FIELDS: Record<Key, string[]> = { smtp: ['password'], cards: [], bepusdt: ['token'], channels: [] };
+const SECRET_FIELDS: Record<Key, string[]> = { smtp: ['password'], cards: [], bepusdt: ['token'], channels: [], currencies: [] };
 
 export class SettingsService {
   private readonly db: Db;

@@ -12,7 +12,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { currencyExponent, toMajor } from '../domain/money.ts';
 import { WebhookVerificationError } from '../providers/types.ts';
-import type { BepusdtSettings } from '../services/settings.ts';
+import { BEPUSDT_FIATS, type BepusdtSettings } from '../services/settings.ts';
 import {
   PaymentGatewayError,
   type CreatedPayment,
@@ -56,7 +56,8 @@ export class BepusdtGateway implements PaymentGateway {
 
   limits(): GatewayLimits {
     const c = this.config();
-    return { currencies: [...c.currencies], minAmount: c.minAmount, maxAmount: c.maxAmount };
+    // Every fiat BEpusdt can price; the platform's currency settings pick which ones users see.
+    return { currencies: [...BEPUSDT_FIATS], minAmount: c.minAmount, maxAmount: c.maxAmount };
   }
 
   async createPayment(input: CreatePaymentInput): Promise<CreatedPayment> {

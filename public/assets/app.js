@@ -698,7 +698,7 @@ function openIssueSheet() {
         </div>
       </div>
       <div class="fields-2">
-        <label class="field"><span>币种</span><select class="input" name="currency">${CURRENCIES.map((c) => html`<option>${c}</option>`)}</select></label>
+        <label class="field"><span>币种</span><select class="input" name="currency">${(state.me.currencies?.card ?? CURRENCIES).map((c) => html`<option>${c}</option>`)}</select></label>
         <label class="field"><span data-amount-label>卡内额度</span><input class="input" name="amount" inputmode="decimal" placeholder="100.00"></label>
       </div>
       <label class="field"><span>单笔限额 <small class="muted" data-pertx-hint>（可选）</small></span><input class="input" name="perTx" inputmode="decimal" placeholder="不填则不限"></label>

@@ -211,6 +211,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
         deposits: s.deposits.options().available,
       },
       cardQuota: s.cards.cardQuota(user.id),
+      currencies: { card: s.settings.get('currencies').card, deposit: s.deposits.options().currencies },
     };
   });
   // Real-name verification (optional, platform-level): reviewed by staff, then pushed to every channel.
@@ -239,6 +240,9 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   app.post('/cards', async (req, reply) => {
     const user = verified(req);
     const body = issueCard.parse(req.body);
+    if (!(s.settings.get('currencies').card as readonly string[]).includes(body.currency)) {
+      throw new AppError(400, 'currency_unsupported', `暂不支持开 ${body.currency} 卡`);
+    }
     // The product decides the channel. No KYC needed to start: a cardholder is created on that
     // channel on first issue (real-name if the user passed platform KYC, else non-personalized).
     const product = s.cards.resolveProduct(body.productId);

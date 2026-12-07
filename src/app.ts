@@ -119,7 +119,10 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
     // Register more gateways here; the first enabled one takes new orders.
     ...(o.enableDevTools ? [new MockGateway()] : []),
   ];
-  const deposits = new DepositService(db, wallet, { gateways, fees, publicBaseUrl: o.publicBaseUrl, appName: o.appName, logger });
+  // Top-up currencies: the platform setting; before it was first saved, the ones picked in the BEpusdt settings.
+  const depositCurrencies = () =>
+    !settings.updatedAt('currencies') && settings.updatedAt('bepusdt') ? settings.get('bepusdt').currencies : settings.get('currencies').deposit;
+  const deposits = new DepositService(db, wallet, { gateways, fees, currencies: depositCurrencies, publicBaseUrl: o.publicBaseUrl, appName: o.appName, logger });
   return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits };
 }
 

@@ -40,7 +40,7 @@ export class ApiError extends Error {
 const FRIENDLY = {
   email_taken: '该邮箱已注册',
   insufficient_funds: '钱包余额不足',
-  cardholder_not_ready: '身份认证尚未通过，暂时无法开卡',
+  cardholder_not_ready: '发卡机构正在审核持卡人信息，通过后即可开卡（通常几分钟），请稍后再试',
   cardholder_exists: '已提交过身份认证',
   card_terminal: '卡片已注销',
   card_not_issued: '卡片尚未开通',

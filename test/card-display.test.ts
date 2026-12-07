@@ -313,6 +313,31 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(personalizedOf(card.id), true);
   });
 
+  it('a cardholder still PENDING locally is re-read upstream before issuing (no webhook needed)', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    const ch = services.cardholders.get((await c('GET', '/me')).json().cardholder.id);
+    const upstream = mock.cardholders.get(ch.providerCardholderId)!;
+
+    // Upstream still reviewing: issuing is refused with the not-ready error.
+    services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
+    upstream.status = 'PENDING';
+    assert.equal((await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json().error.code, 'cardholder_not_ready');
+
+    // Upstream became READY but no webhook arrived: issuing picks it up.
+    upstream.status = 'READY';
+    const ok = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(ok.statusCode, 201, ok.body);
+    assert.equal(services.cardholders.get(ch.id).status, 'READY');
+
+    // Admins can pull the status by hand too.
+    services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
+    const a = await adminClient();
+    const r = await a('POST', `/admin/api/cardholders/${ch.id}/refresh`);
+    assert.equal(r.json().cardholder.status, 'READY');
+  });
+
   it('issuing retries a failed identity sync before giving up', async () => {
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });

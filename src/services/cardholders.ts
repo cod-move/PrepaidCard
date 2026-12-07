@@ -109,6 +109,14 @@ export class CardholderService {
    * platform-approved identity when the user passed KYC, otherwise a non-personalized DELEGATE (no KYC).
    */
   async ensureForUser(userId: string, email: string, channel?: string): Promise<Cardholder> {
+    const ch = await this.issuingHolder(userId, email, channel);
+    // Still under the issuer's review (PENDING / INCOMPLETE): read its current status rather than
+    // waiting for the webhook, which may be missing or late.
+    if (ch.status === 'PENDING' || ch.status === 'INCOMPLETE') return this.refresh(ch.id).catch(() => this.get(ch.id));
+    return ch;
+  }
+
+  private async issuingHolder(userId: string, email: string, channel?: string): Promise<Cardholder> {
     const existing = this.active(userId, channel);
     const identity = this.identityOf(userId);
     if (!existing) {

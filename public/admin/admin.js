@@ -243,7 +243,7 @@ async function userDetailPage(root, [id], stale) {
         <div><dt>用户 ID</dt><dd class="mono small">${u.id}</dd></div>
         <div><dt>注册时间</dt><dd>${fmtDate(u.createdAt, false)}</dd></div>
         <div><dt>实名认证</dt><dd>${d.kyc[0] ? html`<a href="#/kyc/${d.kyc[0].id}">${pill(KYC[d.kyc[0].status])}</a> ${d.kyc[0].fullName}` : '未提交'}</dd></div>
-        <div><dt>渠道持卡人</dt><dd>${d.cardholders.length ? d.cardholders.map((c) => html`<div>${holderText(c)}</div>`) : '未开卡'}
+        <div><dt>渠道持卡人</dt><dd>${d.cardholders.length ? d.cardholders.map((c) => html`<div>${holderText(c)}${c.status !== 'DELETED' ? html` <button class="btn ghost sm" data-holder-refresh="${c.id}" title="从渠道拉取最新状态">刷新</button>` : ''}</div>`) : '未开卡'}
           ${d.kyc[0]?.status === 'APPROVED' && d.cardholders.some((c) => c.type === 'DELEGATE' && c.status !== 'DELETED') ? html`<button class="btn ghost sm" data-kyc-sync>同步实名到渠道</button>` : ''}</dd></div>
         <div><dt>二次验证</dt><dd>${u.totpEnabled ? '身份验证器' : '邮箱验证码'}</dd></div>
         <div><dt>普通卡上限</dt><dd>${limitText(u.maxCards ?? settings.cards.defaultMaxCards)} <small class="muted">${u.maxCards === null ? '（平台默认）' : '（单独设置）'} · 持有 ${liveOf(false)} 张</small>
@@ -321,6 +321,13 @@ async function userDetailPage(root, [id], stale) {
       done('已保存');
     },
   }));
+  $$('[data-holder-refresh]', root).forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
+    try {
+      const r = await adminApi('POST', `/cardholders/${b.dataset.holderRefresh}/refresh`);
+      toast(`${r.cardholder.provider}：${r.cardholder.type === 'INDIVIDUAL' ? '实名' : '不记名'} · ${r.cardholder.status}`, 'success');
+      rerender();
+    } catch (e) { toast(e.message, 'error'); }
+  })));
   const sync = $('[data-kyc-sync]', root);
   sync?.addEventListener('click', () => withBusy(sync, async () => {
     const r = await adminApi('POST', `/users/${id}/kyc-sync`);

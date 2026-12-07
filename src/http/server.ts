@@ -59,7 +59,8 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     if (err instanceof ProviderError) {
       req.log.warn({ err, provider: err.provider, upstreamStatus: err.httpStatus, upstreamCode: err.code }, 'upstream error');
       return reply
-        .status(err.retryable ? 503 : 502)
+        // Not 502: proxies such as Cloudflare replace an origin 502/504 with their own error page.
+        .status(err.retryable ? 503 : 424)
         .send({ error: { code: err.retryable ? 'upstream_unavailable' : 'upstream_error', message: err.message, upstreamStatus: err.httpStatus ?? null, upstreamCode: err.code ?? null } });
     }
     if (err instanceof RangeError) return reply.status(400).send({ error: { code: 'invalid_argument', message: err.message } });

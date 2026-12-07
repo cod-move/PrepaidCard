@@ -189,7 +189,7 @@ export class DepositService {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       this.db.prepare(`UPDATE deposit_orders SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ? AND status = 'CREATING'`).run(reason.slice(0, 500), nowIso(), id);
-      if (err instanceof PaymentGatewayError) throw new AppError(err.retryable ? 503 : 502, 'gateway_error', err.message);
+      if (err instanceof PaymentGatewayError) throw new AppError(err.retryable ? 503 : 424, 'gateway_error', err.message);
       throw err;
     }
     return this.get(id);

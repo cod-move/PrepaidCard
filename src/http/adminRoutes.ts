@@ -375,7 +375,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     try {
       await s.mailer.sendTest(to, 'VCard');
     } catch (err) {
-      throw new AppError(502, 'smtp_failed', `发送失败：${err instanceof Error ? err.message : String(err)}`);
+      throw new AppError(424, 'smtp_failed', `发送失败：${err instanceof Error ? err.message : String(err)}`);
     }
     audit(req, 'settings.smtp_test', { type: 'settings', id: 'smtp' }, { to });
     return { ok: true };

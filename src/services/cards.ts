@@ -334,7 +334,7 @@ export class CardService {
     } catch (err) {
       if (err instanceof ProviderError && !err.retryable) {
         await this.markFailed(card, err.message);
-        throw new AppError(502, 'upstream_rejected', err.message);
+        throw new AppError(424, 'upstream_rejected', err.message);
       }
       // Outcome unknown (timeout / 5xx / 429): keep the reservation, let the client retry with the same key.
       this.log.warn({ cardId: card.id, err }, 'card creation outcome unknown; awaiting retry');
@@ -443,7 +443,7 @@ export class CardService {
           .prepare('UPDATE cards SET allocated_amount = ?, controls_json = ?, updated_at = ? WHERE id = ?')
           .run(card.allocatedAmount, JSON.stringify(card.controls), nowIso(), card.id);
       });
-      throw err instanceof ProviderError ? new AppError(502, 'upstream_rejected', err.message) : err;
+      throw err instanceof ProviderError ? new AppError(424, 'upstream_rejected', err.message) : err;
     }
   }
 

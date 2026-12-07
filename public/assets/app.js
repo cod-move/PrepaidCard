@@ -1,6 +1,6 @@
 import {
   $, $$, api, html, raw, icons, money, toMinor, fmtDate, dayLabel, toast, openSheet, confirmSheet, withBusy, CURRENCIES,
-  hashRoute, withStepUp, openOutbox, setDevMail,
+  hashRoute, withStepUp, openOutbox, setDevMail, fractionDigits,
 } from './lib.js';
 
 // =====================================================================
@@ -647,6 +647,31 @@ function productFeePill(p, cur) {
   if (p.singleUse && p.regular && p.singleUseIssueFee !== p.issueFee) return html`<span class="pill">${issueFeeText(p, p.issueFee, p.singleUseIssueFee, cur)}</span>`;
   return html`<span class="pill ${fee ? '' : 'ok'}">${fee ? money(fee, cur) : '免费开卡'}</span>`;
 }
+/** Modal shown when the wallet can't cover a new card; offers a top-up for the difference. */
+function insufficientFundsDialog({ currency, need, fee, cardAmount, onDeposit }) {
+  const available = walletBalance(currency).available;
+  const short = Math.max(0, need - available);
+  const canDeposit = state.me.features.deposits;
+  openSheet({
+    title: '钱包余额不足',
+    submitLabel: canDeposit ? `去充值 ${money(short, currency)}` : '知道了',
+    body: html`<div class="form">
+      <div class="banner warn small">${raw(icons.alert)}<div class="grow">开卡需要从钱包扣除${cardAmount ? '卡内额度和' : ''}开卡费，当前 ${currency} 余额不够。</div></div>
+      <div class="fee-box small">
+        ${cardAmount ? html`<div class="row between"><span>卡内额度</span><b>${money(cardAmount, currency)}</b></div>` : ''}
+        <div class="row between"><span>开卡费</span><b>${fee ? money(fee, currency) : '免费'}</b></div>
+        <div class="row between"><span>合计需要</span><b>${money(need, currency)}</b></div>
+        <div class="row between"><span>钱包可用</span><b>${money(available, currency)}</b></div>
+        <div class="row between"><span>还差</span><b class="bad-text">${money(short, currency)}</b></div>
+      </div>
+      ${canDeposit ? '' : html`<p class="small muted">请联系客服为钱包充值。</p>`}</div>`,
+    onSubmit: canDeposit ? async () => {
+      onDeposit?.();
+      openDepositSheet({ currency, amount: short });
+    } : async () => {},
+  });
+}
+
 const walletBalance = (cur) => state.me.balances.find((b) => b.currency === cur) ?? { currency: cur, available: 0, held: 0, reserved: 0 };
 
 function openIssueSheet() {
@@ -755,7 +780,7 @@ function openIssueSheet() {
       form.addEventListener('change', sync);
       sync();
     },
-    async onSubmit(form) {
+    async onSubmit(form, dlg) {
       const currency = form.currency.value;
       const fundingMode = form.fundingMode.value;
       const amountRaw = form.amount.value.trim();
@@ -773,10 +798,26 @@ function openIssueSheet() {
       const cardAmount = fundingMode === 'PREFUNDED' ? amount : (amount ?? perTransactionLimit);
       if (range && cardAmount < range.min) throw new Error(`额度不能低于 ${money(range.min, currency)}`);
       if (range?.max && cardAmount > range.max) throw new Error(`额度不能超过 ${money(range.max, currency)}`);
-      const card = await api('POST', '/cards', {
-        idempotencyKey: crypto.randomUUID(), currency, fundingMode, amount, perTransactionLimit, productId: form.productId?.value || undefined,
-        singleUse: form.singleUse.checked || undefined, nickname: form.nickname.value.trim() || undefined,
-      });
+      // The wallet pays the issue fee, plus the card's balance for prefunded cards.
+      const su = form.singleUse.checked;
+      const fee = (su ? (product ? product.singleUseIssueFee : pricing?.defaultSingleUseIssueFee) : (product ? product.issueFee : pricing?.defaultIssueFee)) ?? 0;
+      const need = (fundingMode === 'PREFUNDED' ? amount : 0) + fee;
+      const shortfall = () => {
+        insufficientFundsDialog({ currency, need, fee, cardAmount: fundingMode === 'PREFUNDED' ? amount : 0, onDeposit: () => dlg.close() });
+        return new Error(''); // keep the sheet open, no inline message: the dialog explains
+      };
+      if (need > walletBalance(currency).available) throw shortfall();
+      let card;
+      try {
+        card = await api('POST', '/cards', {
+          idempotencyKey: crypto.randomUUID(), currency, fundingMode, amount, perTransactionLimit, productId: form.productId?.value || undefined,
+          singleUse: su || undefined, nickname: form.nickname.value.trim() || undefined,
+        });
+      } catch (e) {
+        if (e.code !== 'insufficient_funds') throw e;
+        await loadMe(); // balance changed elsewhere: show the current figure
+        throw shortfall();
+      }
       toast('开卡成功', 'success');
       await loadMe();
       go(`/cards/${card.id}`);
@@ -808,6 +849,17 @@ function depositFeeText(d, cur) {
   return [d.rateBps ? bps(d.rateBps) : null, d.fixedAmount ? money(d.fixedAmount, cur) : null].filter(Boolean).join(' + ');
 }
 const calcFee = (amount, d) => (amount > 0 ? Math.min(amount, d.fixedAmount + Math.ceil((amount * d.rateBps) / 10_000)) : 0);
+/** Mirrors FeeService.depositQuote: the smallest payment that credits `credit` after the fee. */
+function depositGross(credit, d) {
+  if (!(credit > 0) || (!d.fixedAmount && !d.rateBps) || d.rateBps >= 10_000) return credit;
+  const net = (g) => g - calcFee(g, d);
+  let g = Math.ceil(((credit + d.fixedAmount) * 10_000) / (10_000 - d.rateBps));
+  while (net(g) < credit) g++;
+  while (g > credit && net(g - 1) >= credit) g--;
+  return g;
+}
+/** Wallet credit of an order (legacy orders have no fixed fee: show the gross). */
+const creditOf = (o) => o.creditAmount ?? o.amount;
 
 const DEPOSIT_STATUS = {
   CREATING: ['创建中', 'info'], PENDING: ['待支付', 'warn'], PAID: ['已到账', 'ok'], EXPIRED: ['已过期', ''], FAILED: ['失败', 'bad'],
@@ -820,13 +872,15 @@ const PAY_METHOD = (m) => {
 };
 const coinOf = (m) => (m ? (['trx', 'eth', 'bnb', 'gram'].includes(m.split('.')[1]) ? m.split('.')[1].toUpperCase() : m.split('.')[0].toUpperCase()) : '');
 
-async function openDepositSheet() {
+/** `prefill` ({ currency, amount }) is optional; called as a click handler it receives the event. */
+async function openDepositSheet(prefill) {
+  const pre = prefill && !(prefill instanceof Event) ? prefill : {};
   let opts;
   try { opts = await api('GET', '/deposits/options'); } catch (e) { return toast(e.message, 'error'); }
   if (!opts.available) return toast('充值暂未开放', 'error');
   if (!state.me.user.emailVerified) return toast('请先验证邮箱', 'error');
   let pricing = null;
-  const cur0 = opts.currencies[0];
+  const cur0 = opts.currencies.includes(pre.currency) ? pre.currency : opts.currencies[0];
   openSheet({
     title: '钱包充值',
     submitLabel: '下一步',
@@ -834,7 +888,7 @@ async function openDepositSheet() {
       <div class="banner info small">${raw(icons.wallet)}<div class="grow">${opts.label}。下单后按页面显示的金额和地址转账，到账后自动入账。</div></div>
       <div class="fields-2">
         <label class="field"><span>到账币种</span><select class="input" name="currency">${opts.currencies.map((c) => html`<option>${c}</option>`)}</select></label>
-        <label class="field"><span>金额</span><input class="input" name="amount" inputmode="decimal" placeholder="100.00" autofocus></label>
+        <label class="field"><span>到账金额</span><input class="input" name="amount" inputmode="decimal" placeholder="100.00" autofocus></label>
       </div>
       <p class="small muted" data-range></p>
       <div class="fee-box small" data-fees></div></div>`,
@@ -842,19 +896,24 @@ async function openDepositSheet() {
       const form = $('form', dlg);
       const render = () => {
         const cur = form.currency.value;
-        $('[data-range]', dlg).textContent = `单笔 ${money(opts.minAmount, cur)} – ${money(opts.maxAmount, cur)}`;
+        $('[data-range]', dlg).textContent = `到账金额 ${money(opts.minAmount, cur)} – ${money(opts.maxAmount, cur)}，手续费另计`;
         if (!pricing) return;
-        const amount = toMinor(form.amount.value, cur);
-        const fee = calcFee(amount, pricing.deposit);
+        const credit = toMinor(form.amount.value, cur);
+        const gross = depositGross(credit, pricing.deposit);
         $('[data-fees]', dlg).innerHTML = String(html`
-          <div class="row between"><span>手续费（${depositFeeText(pricing.deposit, cur)}）</span><b>${amount > 0 ? money(fee, cur) : '—'}</b></div>
-          <div class="row between"><span>预计到账</span><b>${amount > 0 ? money(amount - fee, cur) : '—'}</b></div>`);
+          <div class="row between"><span>到账金额</span><b>${credit > 0 ? money(credit, cur) : '—'}</b></div>
+          <div class="row between"><span>手续费（${depositFeeText(pricing.deposit, cur)}）</span><b>${credit > 0 ? money(gross - credit, cur) : '—'}</b></div>
+          <div class="row between"><span>需支付</span><b>${credit > 0 ? money(gross, cur) : '—'}</b></div>`);
       };
       const load = async () => {
         pricing = await api('GET', `/pricing?currency=${form.currency.value}`).catch(() => null);
         render();
       };
       form.currency.value = cur0;
+      if (pre.amount > 0 && pre.currency === cur0) {
+        const a = Math.max(pre.amount, opts.minAmount);
+        form.amount.value = (a / 10 ** fractionDigits(cur0)).toFixed(fractionDigits(cur0));
+      }
       form.currency.addEventListener('change', load);
       form.amount.addEventListener('input', render);
       load();
@@ -863,7 +922,7 @@ async function openDepositSheet() {
       const currency = form.currency.value;
       const amount = toMinor(form.amount.value, currency);
       if (!(amount > 0)) throw new Error('请输入有效金额');
-      if (amount < opts.minAmount || amount > opts.maxAmount) throw new Error(`金额需在 ${money(opts.minAmount, currency)} – ${money(opts.maxAmount, currency)} 之间`);
+      if (amount < opts.minAmount || amount > opts.maxAmount) throw new Error(`到账金额需在 ${money(opts.minAmount, currency)} – ${money(opts.maxAmount, currency)} 之间`);
       const order = await api('POST', '/deposits', { currency, amount });
       go(`/deposits/${order.id}`);
     },
@@ -879,7 +938,7 @@ async function depositsPage(root, _p, stale) {
     <div class="panel">${list.items.length
       ? html`<div class="list">${list.items.map((o) => html`<a class="list-item" href="#/deposits/${o.id}">
           <div class="ico">${raw(icons.wallet)}</div>
-          <div class="grow"><div class="title">${money(o.amount, o.currency)}</div><div class="sub">${fmtDate(o.createdAt)} · ${PAY_METHOD(o.payMethod)}</div></div>
+          <div class="grow"><div class="title">${money(creditOf(o), o.currency)}</div><div class="sub">${fmtDate(o.createdAt)} · ${PAY_METHOD(o.payMethod)}</div></div>
           ${pill(DEPOSIT_STATUS[o.status] ?? [o.status, ''])}</a>`)}</div>`
       : html`<div class="empty">${raw(icons.wallet)}<h3>还没有充值记录</h3></div>`}</div>`);
   $('[data-deposit]', root)?.addEventListener('click', openDepositSheet);
@@ -891,7 +950,7 @@ async function depositPage(root, [id], stale) {
   const pending = o.status === 'PENDING';
   const coin = coinOf(o.payMethod);
   root.innerHTML = String(html`
-    <div class="page-head"><div><a href="#/deposits" class="small">← 充值记录</a><h1>充值 ${money(o.amount, o.currency)}</h1>
+    <div class="page-head"><div><a href="#/deposits" class="small">← 充值记录</a><h1>充值 ${money(creditOf(o), o.currency)}</h1>
       <p class="sub muted small">订单号 <span class="mono">${o.id.slice(0, 8)}</span> · ${fmtDate(o.createdAt)}</p></div>
       ${pill(DEPOSIT_STATUS[o.status] ?? [o.status, ''])}</div>
     <div class="stack narrow">
@@ -914,7 +973,8 @@ async function depositPage(root, [id], stale) {
       ${o.status === 'FAILED' ? html`<div class="panel empty">${raw(icons.alert)}<h3>下单失败</h3><p class="small">${o.failureReason ?? ''}</p>
         <p class="mt"><button class="btn primary" data-deposit>重新充值</button></p></div>` : ''}
       <div class="panel panel-pad"><dl class="kv">
-        <div><dt>充值金额</dt><dd>${money(o.amount, o.currency)}</dd></div>
+        <div><dt>${o.fee !== null ? '到账金额' : '充值金额'}</dt><dd>${money(creditOf(o), o.currency)}</dd></div>
+        ${o.fee !== null ? html`<div><dt>手续费</dt><dd>${o.fee ? money(o.fee, o.currency) : '免费'}</dd></div><div><dt>支付金额</dt><dd>${money(o.amount, o.currency)}</dd></div>` : ''}
         <div><dt>支付方式</dt><dd>${PAY_METHOD(o.payMethod)}</dd></div>
         ${o.payAmount ? html`<div><dt>应付</dt><dd class="mono">${o.payAmount} ${coin}</dd></div>` : ''}
         ${o.txId ? html`<div><dt>交易哈希</dt><dd class="mono addr">${o.txId}</dd></div>` : ''}
@@ -946,7 +1006,7 @@ async function depositPage(root, [id], stale) {
       const now = await api('GET', `/deposits/${o.id}`);
       if (stale()) return;
       if (now.status !== 'PENDING') {
-        if (now.status === 'PAID') { toast(`充值 ${money(now.amount, now.currency)} 已到账`, 'success'); await loadMe(); }
+        if (now.status === 'PAID') { toast(`充值 ${money(creditOf(now), now.currency)} 已到账`, 'success'); await loadMe(); }
         return rerender();
       }
     } catch { /* keep polling */ }

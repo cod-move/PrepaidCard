@@ -1,6 +1,8 @@
 // Wallet top-ups through a payment gateway.
 //   create:  order row (CREATING) → gateway order → PENDING with pay address/link
-//   notify:  verified PAID callback → order PAID + wallet credit (minus deposit fee), in one transaction
+//   The user enters the amount to credit; the order's `amount` is what they pay (credit + deposit
+//   fee), and the fee is fixed on the order when it is placed.
+//   notify:  verified PAID callback → order PAID + wallet credit (amount - fee), in one transaction
 //   expiry:  EXPIRED callback, or lazily once expires_at has passed. A later verified PAID callback
 //            still credits an EXPIRED order: the money arrived, the user must get it.
 // The wallet reference is `deposit:<orderId>`, so any replay credits at most once.
@@ -9,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { nowIso, transaction, type Db } from '../db/database.ts';
 import { AppError, notFound } from '../errors.ts';
 import { PaymentGatewayError, type PaymentGateway } from '../payments/types.ts';
+import type { FeeService } from './fees.ts';
 import type { DepositResult, WalletService } from './wallet.ts';
 
 export type DepositStatus = 'CREATING' | 'PENDING' | 'PAID' | 'EXPIRED' | 'FAILED';
@@ -18,7 +21,12 @@ export interface DepositOrder {
   userId: string;
   gateway: string;
   currency: string;
+  /** What the user pays (gross). */
   amount: number;
+  /** Deposit fee fixed when the order was placed; null for legacy orders (computed when credited). */
+  fee: number | null;
+  /** amount - fee: what lands in the wallet (null for legacy orders). */
+  creditAmount: number | null;
   status: DepositStatus;
   providerTradeId: string | null;
   payUrl: string | null;
@@ -40,6 +48,7 @@ interface Row {
   gateway: string;
   currency: string;
   amount: number;
+  fee: number | null;
   status: DepositStatus;
   provider_trade_id: string | null;
   pay_url: string | null;
@@ -56,7 +65,8 @@ interface Row {
 }
 
 const toOrder = (r: Row): DepositOrder => ({
-  id: r.id, userId: r.user_id, gateway: r.gateway, currency: r.currency, amount: Number(r.amount), status: r.status,
+  id: r.id, userId: r.user_id, gateway: r.gateway, currency: r.currency, amount: Number(r.amount),
+  fee: r.fee === null ? null : Number(r.fee), creditAmount: r.fee === null ? null : Number(r.amount) - Number(r.fee), status: r.status,
   providerTradeId: r.provider_trade_id, payUrl: r.pay_url, payAddress: r.pay_address, payAmount: r.pay_amount,
   payMethod: r.pay_method, txId: r.tx_id, failureReason: r.failure_reason, expiresAt: r.expires_at, paidAt: r.paid_at,
   paidBy: r.paid_by, createdAt: r.created_at, updatedAt: r.updated_at,
@@ -70,6 +80,7 @@ export interface DepositServiceOptions {
   gateways: PaymentGateway[];
   publicBaseUrl: string;
   appName: string;
+  fees?: FeeService;
   logger?: { info: (obj: object, msg: string) => void; warn: (obj: object, msg: string) => void };
 }
 
@@ -79,6 +90,7 @@ export class DepositService {
   private readonly gateways: PaymentGateway[];
   private readonly publicBaseUrl: string;
   private readonly appName: string;
+  private readonly fees: FeeService | undefined;
   private readonly log: NonNullable<DepositServiceOptions['logger']>;
 
   constructor(db: Db, wallet: WalletService, opts: DepositServiceOptions) {
@@ -87,6 +99,7 @@ export class DepositService {
     this.gateways = opts.gateways;
     this.publicBaseUrl = opts.publicBaseUrl;
     this.appName = opts.appName;
+    this.fees = opts.fees;
     this.log = opts.logger ?? { info: () => {}, warn: () => {} };
   }
 
@@ -112,15 +125,23 @@ export class DepositService {
     return `${this.publicBaseUrl}/payments/${gateway}/notify`;
   }
 
-  async create(userId: string, currency: string, amount: number): Promise<DepositOrder> {
+  /** Price a top-up: `credit` is what should land in the wallet, `amount` what the user pays. */
+  quote(userId: string, currency: string, credit: number): { credit: number; fee: number; amount: number } {
+    const { gross, fee } = this.fees?.depositQuote(userId, currency.toUpperCase(), credit) ?? { gross: credit, fee: 0 };
+    return { credit, fee, amount: gross };
+  }
+
+  /** `credit` is the amount to land in the wallet; the order is for credit + deposit fee. */
+  async create(userId: string, currency: string, credit: number): Promise<DepositOrder> {
     const g = this.active();
     if (!g) throw new AppError(503, 'deposit_unavailable', '充值暂未开放');
     const cur = currency.toUpperCase();
     const lim = g.limits();
     if (!lim.currencies.includes(cur)) throw new AppError(400, 'currency_unsupported', `暂不支持 ${cur} 充值`);
-    if (!Number.isSafeInteger(amount) || amount < lim.minAmount || amount > lim.maxAmount) {
-      throw new AppError(400, 'amount_out_of_range', '充值金额超出允许范围');
+    if (!Number.isSafeInteger(credit) || credit < lim.minAmount || credit > lim.maxAmount) {
+      throw new AppError(400, 'amount_out_of_range', '到账金额超出允许范围');
     }
+    const { amount, fee } = this.quote(userId, cur, credit);
 
     const id = randomUUID();
     const now = nowIso();
@@ -131,8 +152,8 @@ export class DepositService {
       );
       if (open >= MAX_OPEN_ORDERS) throw new AppError(429, 'too_many_open_orders', '未完成的充值订单太多，请先完成或等待过期');
       this.db
-        .prepare(`INSERT INTO deposit_orders (id, user_id, gateway, currency, amount, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'CREATING', ?, ?)`)
-        .run(id, userId, g.name, cur, amount, now, now);
+        .prepare(`INSERT INTO deposit_orders (id, user_id, gateway, currency, amount, fee, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'CREATING', ?, ?)`)
+        .run(id, userId, g.name, cur, amount, fee, now, now);
     });
 
     try {
@@ -236,7 +257,7 @@ export class DepositService {
           .prepare(`UPDATE deposit_orders SET status = 'PAID', tx_id = COALESCE(?, tx_id), pay_amount = COALESCE(?, pay_amount), paid_at = ?, paid_by = ?, updated_at = ? WHERE id = ?`)
           .run(info.txId ?? null, info.payAmount ?? null, nowIso(), info.paidBy, nowIso(), id);
       }
-      return this.wallet.depositInTransaction(row.user_id, row.currency, Number(row.amount), `deposit:${row.id}`);
+      return this.wallet.depositInTransaction(row.user_id, row.currency, Number(row.amount), `deposit:${row.id}`, row.fee === null ? undefined : Number(row.fee));
     });
     return { order: this.get(id), deposit };
   }

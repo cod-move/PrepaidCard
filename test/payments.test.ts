@@ -200,35 +200,41 @@ describe('BEpusdt top-up', () => {
     return { a, u };
   }
 
-  it('creates a signed order, credits once on a verified PAID callback', async () => {
-    const { u } = await setup();
+  it('creates a signed order for the amount to credit plus fee, credits once on a verified PAID callback', async () => {
+    const { a, u } = await setup();
     const opts = (await u.c('GET', '/deposits/options')).json();
     assert.deepEqual(opts, { available: true, gateway: 'bepusdt', label: opts.label, currencies: ['USD'], minAmount: 500, maxAmount: 100_000 });
     assert.equal((await u.c('POST', '/deposits', { currency: 'USD', amount: 100 })).json().error.code, 'amount_out_of_range');
 
+    // The user asks for 28.80 to land in the wallet: with a 1% fee they pay 29.10 (29.10 - ceil(0.291) = 28.80).
     const res = await u.c('POST', '/deposits', { currency: 'USD', amount: 2_880 });
     assert.equal(res.statusCode, 201, res.body);
     const order = res.json();
     assert.equal(order.status, 'PENDING');
+    assert.equal(order.amount, 2_910);
+    assert.equal(order.fee, 30);
+    assert.equal(order.creditAmount, 2_880);
+    // A fee change after the order is placed does not change what it credits.
+    await a.c('POST', '/admin/fee-rules', { kind: 'DEPOSIT', currency: 'USD', rateBps: 500 });
     assert.equal(order.payAddress, 'TAddr123');
     assert.match(order.payUrl, /\/pay\/x$/);
     const sent = received.at(-1)!;
-    assert.equal(sent.amount, 28.8);
+    assert.equal(sent.amount, 29.1);
     assert.equal(sent.fiat, 'USD');
     assert.equal(sent.notify_url, 'http://localhost:3000/payments/bepusdt/notify');
 
-    const paid = { trade_id: order.providerTradeId, order_id: order.id, amount: 28.8, actual_amount: '28.83', token: 'TAddr123', block_transaction_id: '0xabc', status: 2 };
+    const paid = { trade_id: order.providerTradeId, order_id: order.id, amount: 29.1, actual_amount: '29.13', token: 'TAddr123', block_transaction_id: '0xabc', status: 2 };
     // Forged signature → rejected, nothing credited.
     assert.equal((await notify(paid, 'wrong-token')).statusCode, 401);
     // Wrong amount → rejected.
-    assert.equal((await notify({ ...paid, amount: 2880 })).statusCode, 409);
+    assert.equal((await notify({ ...paid, amount: 28.8 })).statusCode, 409);
 
     const ok = await notify(paid);
     assert.equal(ok.statusCode, 200);
     assert.equal(ok.body, 'ok');
     assert.equal((await notify(paid)).statusCode, 200); // gateway retry
     const me = (await u.c('GET', '/me')).json();
-    assert.equal(me.balances.find((b: { currency: string }) => b.currency === 'USD').available, 2_880 - 29); // 1% fee
+    assert.equal(me.balances.find((b: { currency: string }) => b.currency === 'USD').available, 2_880);
     const after = (await u.c('GET', `/deposits/${order.id}`)).json();
     assert.equal(after.status, 'PAID');
     assert.equal(after.txId, '0xabc');
@@ -237,9 +243,9 @@ describe('BEpusdt top-up', () => {
   it('expires on a status-3 callback; a late PAID still credits; admins can confirm manually', async () => {
     const { a, u } = await setup();
     const o1 = (await u.c('POST', '/deposits', { currency: 'USD', amount: 1_000 })).json();
-    await notify({ trade_id: o1.providerTradeId, order_id: o1.id, amount: 10, actual_amount: '10.01', token: 'TAddr123', block_transaction_id: '', status: 3 });
+    await notify({ trade_id: o1.providerTradeId, order_id: o1.id, amount: 10.11, actual_amount: '10.12', token: 'TAddr123', block_transaction_id: '', status: 3 });
     assert.equal((await u.c('GET', `/deposits/${o1.id}`)).json().status, 'EXPIRED');
-    await notify({ trade_id: o1.providerTradeId, order_id: o1.id, amount: 10, actual_amount: '10.01', token: 'TAddr123', block_transaction_id: '0x1', status: 2 });
+    await notify({ trade_id: o1.providerTradeId, order_id: o1.id, amount: 10.11, actual_amount: '10.12', token: 'TAddr123', block_transaction_id: '0x1', status: 2 });
     assert.equal((await u.c('GET', `/deposits/${o1.id}`)).json().status, 'PAID');
 
     const o2 = (await u.c('POST', '/deposits', { currency: 'USD', amount: 1_000 })).json();
@@ -247,7 +253,7 @@ describe('BEpusdt top-up', () => {
     assert.equal(manual.statusCode, 200, manual.body);
     assert.equal((await a.c('POST', `/admin/deposits/${o2.id}/mark-paid`, { reason: '重复' })).statusCode, 409);
     const bal = (await u.c('GET', '/me')).json().balances.find((b: { currency: string }) => b.currency === 'USD').available;
-    assert.equal(bal, 2 * (1_000 - 10));
+    assert.equal(bal, 2 * 1_000);
     const list = (await a.c('GET', '/admin/deposits?status=PAID')).json();
     assert.equal(list.total, 2);
   });

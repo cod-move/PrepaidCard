@@ -97,7 +97,7 @@ export class WalletService {
   }
 
   /** Same as deposit(), for callers that already hold a transaction (e.g. a payment-gateway callback). */
-  depositInTransaction(userId: string, currency: string, amount: number, reference: string): DepositResult {
+  depositInTransaction(userId: string, currency: string, amount: number, reference: string, fixedFee?: number): DepositResult {
     assertMinorAmount(amount);
     if (amount === 0) throw new AppError(400, 'invalid_amount', 'amount must be > 0');
     const cur = currency.toUpperCase();
@@ -109,7 +109,8 @@ export class WalletService {
         const fee = prior ? -Number(prior.available_delta) : 0;
         return { ...this.balance(userId, cur), amount, fee, credited: amount - fee };
       }
-      const { fee } = this.fees?.depositFee(userId, cur, amount) ?? { fee: 0 };
+      // An order that fixed its fee when placed (deposit orders) is charged exactly that.
+      const fee = fixedFee !== undefined ? Math.min(fixedFee, amount) : (this.fees?.depositFee(userId, cur, amount).fee ?? 0);
       this.apply({ userId, currency: cur, type: 'DEPOSIT', availableDelta: amount, reference });
       if (fee > 0) this.apply({ userId, currency: cur, type: 'FEE', availableDelta: -fee, reference: `fee:${reference}`, note: 'deposit' });
       return { ...this.balance(userId, cur), amount, fee, credited: amount - fee };

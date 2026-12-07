@@ -58,7 +58,7 @@ npm run typecheck
 |---|---|---|
 | 开卡费 ISSUE | 固定金额（按卡产品 + 卡币种） | 开卡时从钱包扣除；上游明确拒绝开卡时自动退回（`FEE_REFUND`） |
 | 一次性卡开卡费 ISSUE_SINGLE_USE | 同上，只对一次性卡 | 同开卡费。没有匹配的一次性卡规则时，一次性卡按 ISSUE 收取；有任何匹配的（哪怕是平台默认）就用它 |
-| 充值手续费 DEPOSIT | 比例 + 固定金额，不超过充值金额 | 充值到账时扣除，返回 `{ amount, fee, credited }` |
+| 充值手续费 DEPOSIT | 比例 + 固定金额 | 用户输入**到账金额**，系统反算需支付金额（到账 + 手续费），手续费在下单时锁定，之后改费率不影响已下的单 |
 | 换汇费 FX | 比例，按商户币种或卡产品设置（可设默认） | 商户币种 ≠ 卡币种时收取。钱包扣款卡在授权时连同手续费一起冻结，入账时扣除；撤销时一并释放；退款不退换汇费。费率在第一次看到这笔交易时锁定 |
 
 所有手续费都记为账本里的 `FEE` 分录（`note` = issue / deposit / fx），后台概览按币种和类型汇总手续费收入。
@@ -67,9 +67,9 @@ npm run typecheck
 
 支付网关和发卡渠道一样做成适配器（`src/payments/types.ts` 的 `PaymentGateway`），目前接入 **BEpusdt**（`src/payments/bepusdt.ts`），在 `app.ts` 的 `gateways` 列表里注册新网关，第一个启用的网关接新订单。
 
-1. 用户在"总览 / 我的 → 充值"选择币种和金额（显示手续费和预计到账）→ `POST /app/api/deposits`
+1. 用户在"总览 / 我的 → 充值"选择币种并输入**到账金额**（显示手续费和需支付金额）→ `POST /app/api/deposits`（`amount` = 到账金额；订单的 `amount` 为需支付金额，另有 `fee`、`creditAmount`）。开卡时钱包余额不足会弹窗显示差额，可一键按差额充值
 2. 平台在 BEpusdt 下单（`/api/v1/order/create-transaction`，`fiat` = 钱包币种，`amount` = 金额），订单页显示应付 USDT 数量、收款地址二维码、倒计时，以及 BEpusdt 收银台链接
-3. 链上到账后 BEpusdt 回调 `POST /payments/bepusdt/notify`：**校验 MD5 签名、订单号、trade_id、金额**都一致才入账（扣充值手续费），同一订单只入账一次（账本 reference = `deposit:<订单号>`），回复 `ok`
+3. 链上到账后 BEpusdt 回调 `POST /payments/bepusdt/notify`：**校验 MD5 签名、订单号、trade_id、金额**都一致才入账（入账下单时的到账金额），同一订单只入账一次（账本 reference = `deposit:<订单号>`），回复 `ok`
 4. 超时回调（status 3）或过了有效期标记为"已过期"；过期后若仍收到验签通过的支付成功回调，照样入账（钱已经到了）
 5. 链上到账但没回调的，管理员在"充值订单"里**人工确认到账**（需二次验证，记审计日志）
 

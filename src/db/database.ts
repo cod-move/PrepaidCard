@@ -359,6 +359,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE cards ADD COLUMN single_use INTEGER NOT NULL DEFAULT 0;
   UPDATE cards SET single_use = 1 WHERE json_extract(controls_json, '$.singleUse') = 1;
   `,
+  // v10: deposit orders are placed by the amount to credit; the fee is fixed when the order is placed
+  `
+  ALTER TABLE deposit_orders ADD COLUMN fee INTEGER;                -- NULL = legacy order: fee computed when credited
+  `,
 ];
 
 export type Db = DatabaseSync;

@@ -253,6 +253,21 @@ export class FeeService {
     return { fee: Math.min(computeFee(amount, rule), amount), rule };
   }
 
+  /**
+   * What the user must pay so that `credit` lands in the wallet after the deposit fee: the smallest
+   * gross with gross - fee(gross) >= credit.
+   */
+  depositQuote(userId: string, currency: string, credit: number): { gross: number; fee: number } {
+    const rule = this.resolve('DEPOSIT', { userId, currency });
+    if (!rule || (!rule.fixedAmount && !rule.rateBps)) return { gross: credit, fee: 0 };
+    if (rule.rateBps >= 10_000) throw new AppError(400, 'invalid_fee', '充值手续费率配置异常，请联系客服');
+    const net = (g: number) => g - Math.min(computeFee(g, rule), g);
+    let gross = Math.ceil(((credit + rule.fixedAmount) * 10_000) / (10_000 - rule.rateBps));
+    while (net(gross) < credit) gross++;
+    while (gross > credit && net(gross - 1) >= credit) gross--;
+    return { gross, fee: gross - credit };
+  }
+
   /** FX fee rate in bps for paying a merchant in `merchantCurrency` with a `cardCurrency` card of `productId`. */
   fxRateBps(userId: string, productId: string | null, cardCurrency: string, merchantCurrency: string | undefined): number | null {
     if (!merchantCurrency || merchantCurrency.toUpperCase() === cardCurrency.toUpperCase()) return null;

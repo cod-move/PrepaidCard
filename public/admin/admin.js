@@ -917,7 +917,7 @@ async function depositsPage(root, _p, stale) {
       <button class="btn" type="submit">筛选</button></form>
     <div class="panel">${table(['时间', '用户', ['金额', 'num'], '通道', '应付', '状态', '交易哈希', ''],
       r.items.map((o) => html`<tr><td>${fmtDate(o.createdAt)}</td><td><a href="#/users/${o.userId}">${o.userEmail}</a></td>
-        <td class="num">${money(o.amount, o.currency)}</td><td>${GATEWAY[o.gateway] ?? o.gateway} <span class="muted small">${o.payMethod ?? ''}</span></td>
+        <td class="num">${money(o.amount, o.currency)}${o.fee ? html`<div class="small muted">到账 ${money(o.amount - o.fee, o.currency)}</div>` : ''}</td><td>${GATEWAY[o.gateway] ?? o.gateway} <span class="muted small">${o.payMethod ?? ''}</span></td>
         <td class="mono small">${o.payAmount ?? '—'}</td>
         <td>${pill(DEPOSIT_STATUS[o.status] ?? [o.status, ''])}${o.paidBy && o.paidBy !== 'gateway' ? html` ${pill(['人工', 'info'])}` : ''}${o.failureReason ? html` <span class="small muted" title="${o.failureReason}">${o.failureReason.slice(0, 30)}</span>` : ''}</td>
         <td class="mono small wrap">${o.txId ?? ''}</td>

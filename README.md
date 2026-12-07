@@ -87,10 +87,10 @@ npm run typecheck
   - 身份信息和照片都用 AES-256-GCM 加密后存入数据库（`kyc_submissions`、`kyc_documents`），密钥由 `APP_SECRET` 派生。
 - 平台工作人员在后台"实名审核"中查看资料和照片，选择**通过**或**驳回**（需填写原因，用户可见，可重新提交）。查看资料、查看每张照片、通过、驳回都写入审计日志。
 - **审核通过后同步到所有渠道**：
-  - 已有 DELEGATE 持卡人的渠道：调用渠道的更新接口升级为 INDIVIDUAL。Airwallex 在自己审核通过前仍按 DELEGATE 处理（照常可开不记名卡），通过后 `type` 变为 INDIVIDUAL（通过 `issuing.cardholder.*` Webhook 或"刷新状态"同步）；
+  - 已有 DELEGATE 持卡人的渠道：调用渠道的更新接口升级为 INDIVIDUAL。Airwallex 在自己审核通过前仍按 DELEGATE 处理，通过后 `type` 变为 INDIVIDUAL（通过 `issuing.cardholder.*` Webhook 或"刷新状态"同步）；
   - 还没有持卡人的渠道（包括以后新接入的渠道）：首次开卡时直接用平台已审核的身份创建 INDIVIDUAL 持卡人，用户不用再提交一次；
   - 某个渠道同步失败不影响审核结果，错误记在该持卡人上（后台显示"同步失败"），可在用户详情点"同步实名到渠道"重试。
-- 实名后**新开的卡为实名卡**（`is_personalized=true`），之前开的不记名卡保持不变。
+- 实名后**新开的卡一律为实名卡**（INDIVIDUAL 持卡人，`is_personalized=true`），之前开的不记名卡保持不变。开卡时如果该渠道的持卡人还是 DELEGATE：先补做实名同步（之前没同步或同步失败的），再向渠道查询最新状态（不依赖 Webhook）；已升级就开实名卡，渠道还在审核则返回 409 `cardholder_upgrading`（"审核通过后即可开实名卡"），同步失败返回 409 `cardholder_upgrade_failed`，不会再给实名用户开不记名卡。
 - 证件照片目前只保存在平台，渠道只收到身份字段和证件号码。如果某个渠道要求上传证件照片（Airwallex 的 `document_front_file_id` 等字段），需要在适配器里接上它的文件上传接口。
 
 ## 查看卡号（安全 iframe）

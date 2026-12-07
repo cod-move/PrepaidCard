@@ -229,6 +229,51 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(retry.sync[0].cardholder.type, 'INDIVIDUAL');
     assert.equal(retry.sync[0].cardholder.syncError, null);
   });
+
+  it('real-name users never get another non-personalized card: issue waits for the upgrade, read upstream', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const first = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal(personalizedOf(first.id), false);
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+
+    // The upstream accepts the upgrade but keeps the cardholder DELEGATE while it reviews.
+    const orig = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async (chId) => ({ ...mock.cardholders.get(chId)! });
+    await a('POST', `/admin/api/kyc/${id}/approve`);
+    const pending = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(pending.statusCode, 409);
+    assert.equal(pending.json().error.code, 'cardholder_upgrading');
+    mock.updateCardholder = orig;
+
+    // Approved upstream, but no webhook reached us: issuing reads the upstream state and goes personalized.
+    const ch = (await c('GET', '/me')).json().cardholder;
+    mock.cardholders.get(services.cardholders.get(ch.id).providerCardholderId)!.type = 'INDIVIDUAL';
+    const second = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(second.statusCode, 201, second.body);
+    assert.equal(personalizedOf(second.json().id), true);
+    assert.equal(services.cardholders.get(ch.id).type, 'INDIVIDUAL');
+  });
+
+  it('issuing retries a failed identity sync before giving up', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const orig = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async () => { throw new ProviderError({ provider: 'mock', message: 'upstream down', retryable: true }); };
+    await a('POST', `/admin/api/kyc/${id}/approve`);
+    const failed = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(failed.json().error.code, 'cardholder_upgrade_failed');
+    mock.updateCardholder = orig;
+    const ok = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(ok.statusCode, 201, ok.body);
+    assert.equal(personalizedOf(ok.json().id), true);
+  });
 });
 
 describe('issuing webhooks', () => {

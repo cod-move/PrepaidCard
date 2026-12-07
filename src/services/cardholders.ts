@@ -110,9 +110,22 @@ export class CardholderService {
    */
   async ensureForUser(userId: string, email: string, channel?: string): Promise<Cardholder> {
     const existing = this.active(userId, channel);
-    if (existing) return existing;
     const identity = this.identityOf(userId);
-    return this.create(userId, identity ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
+    if (!existing) {
+      return this.create(userId, identity ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
+    }
+    if (existing.type !== 'DELEGATE' || !identity || existing.status === 'DISABLED') return existing;
+    // A real-name user still on a non-personalized cardholder: get the upgrade done (or its latest
+    // state: the webhook may not have arrived) instead of issuing another non-personalized card.
+    let ch = existing;
+    if (!ch.upgradeRequestedAt || ch.syncError) {
+      await this.syncIdentity(userId);
+      ch = this.get(ch.id);
+    }
+    if (ch.type === 'DELEGATE' && ch.upgradeRequestedAt) ch = await this.refresh(ch.id).catch(() => this.get(ch.id));
+    if (ch.type === 'INDIVIDUAL') return ch;
+    if (ch.syncError) throw conflict('cardholder_upgrade_failed', `实名信息同步到发卡渠道失败，请联系客服处理（${ch.syncError.slice(0, 120)}）`);
+    throw conflict('cardholder_upgrading', '实名信息正在同步到发卡渠道，审核通过后即可开实名卡，请稍后再试');
   }
 
   /**

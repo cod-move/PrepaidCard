@@ -16,10 +16,8 @@ import type {
   TransactionEvent,
 } from '../domain/types.ts';
 
-export interface CreateCardholderInput {
-  type: CardholderType;
-  email: string;
-  mobileNumber?: string;
+/** Identity data for a real-name (INDIVIDUAL) cardholder. */
+export interface CardholderIdentity {
   name: PersonName;
   dateOfBirth: string; // YYYY-MM-DD
   address: Address;
@@ -30,11 +28,22 @@ export interface CreateCardholderInput {
   screeningConsent: boolean;
 }
 
-export type UpdateCardholderInput = Partial<Omit<CreateCardholderInput, 'type' | 'email'>>;
+/**
+ * DELEGATE: non-personalized cards only, just an email (+ mobile for 3DS); no KYC.
+ * INDIVIDUAL: real-name cardholder, identity required; cards may be personalized.
+ */
+export type CreateCardholderInput =
+  | { type: 'DELEGATE'; email: string; mobileNumber?: string }
+  | ({ type: 'INDIVIDUAL'; email: string; mobileNumber?: string } & CardholderIdentity);
+
+/** Partial identity update; with type INDIVIDUAL (and complete identity) it upgrades a DELEGATE cardholder. */
+export type UpdateCardholderInput = Partial<CardholderIdentity> & { mobileNumber?: string; type?: 'INDIVIDUAL' };
 
 export interface ProviderCardholder {
   providerId: string;
   status: CardholderStatus;
+  /** Upstream's current type, when it reports one (a DELEGATE stays DELEGATE until an upgrade is approved). */
+  type?: CardholderType;
   /** Upstream's own status string, kept for debugging. */
   rawStatus: string;
 }
@@ -52,6 +61,8 @@ export interface CreateCardInput {
   /** Name of the operator creating the card (some upstreams require it). */
   createdBy: string;
   autoCloseDate?: string;
+  /** Issue on a specific BIN (card product). Upstream account must be enabled for BIN selection. */
+  bin?: string;
 }
 
 export interface UpdateCardInput {
@@ -76,6 +87,23 @@ export interface SensitiveCardDetails {
   nameOnCard?: string;
 }
 
+/**
+ * A short-lived upstream-hosted page that shows PAN/expiry/CVV inside an iframe, so card data never
+ * reaches the platform (no PCI scope). The page reports to its parent via postMessage with
+ * `type` = `${messagePrefix}mounted|loading|loaded|error|resize`.
+ */
+export interface CardDetailsFrame {
+  /** iframe src. Carries a one-minute token in its fragment: load it at once, never log it. */
+  url: string;
+  messagePrefix: string;
+  expiresAt: string;
+}
+
+/** What the client gets when the user asks to see full card details. */
+export type CardDetailsDisplay =
+  | ({ mode: 'iframe' } & CardDetailsFrame)
+  | ({ mode: 'direct' } & SensitiveCardDetails);
+
 export interface ProviderRemainingLimits {
   currency: string;
   limits: RemainingLimit[];
@@ -83,9 +111,13 @@ export interface ProviderRemainingLimits {
 
 /** Provider-neutral webhook event after parsing. Unknown events are passed through as `other`. */
 export type NormalizedEvent =
-  | { kind: 'cardholder.status'; eventId: string; providerCardholderId: string; status: CardholderStatus; raw: unknown }
+  | { kind: 'cardholder.status'; eventId: string; providerCardholderId: string; status: CardholderStatus; type?: CardholderType; raw: unknown }
   | { kind: 'card.status'; eventId: string; providerCardId: string; status: CardStatus; raw: unknown }
   | { kind: 'card.transaction_event'; eventId: string; event: TransactionEvent; raw: unknown }
+  /** Card renewed upstream: same card id, new expiry/CVV (and maybe number). */
+  | { kind: 'card.reissued'; eventId: string; providerCardId: string; maskedPan?: string; raw: unknown }
+  /** Something changed in a card's transactions but the payload is not a transaction event: pull them (idempotent). */
+  | { kind: 'card.activity'; eventId: string; providerCardId: string; type: string; raw: unknown }
   | { kind: 'other'; eventId: string; type: string; raw: unknown };
 
 export interface WebhookRequest {
@@ -144,15 +176,28 @@ export interface CardIssuingProvider {
   createCard(input: CreateCardInput): Promise<ProviderCard>;
   getCard(providerCardId: string): Promise<ProviderCard>;
   updateCard(providerCardId: string, input: UpdateCardInput): Promise<ProviderCard>;
+  /** Raw PAN/CVV. Only used when the channel has no hosted display (puts the platform in PCI scope). */
   getSensitiveDetails(providerCardId: string): Promise<SensitiveCardDetails>;
+  /**
+   * Upstream-hosted secure display. When present, the platform uses it instead of getSensitiveDetails.
+   * `lang` is a BCP-47-ish hint such as zh or en.
+   */
+  createCardDetailsFrame?(providerCardId: string, opts: { lang?: string }): Promise<CardDetailsFrame>;
+  /** Origins the web app must allow in CSP frame-src for createCardDetailsFrame. */
+  readonly frameOrigins?: readonly string[];
   getRemainingLimits(providerCardId: string): Promise<ProviderRemainingLimits>;
   listTransactionEvents(params: ListTransactionEventsParams): Promise<{ items: TransactionEvent[]; nextCursor?: string }>;
 
   /** Present only when the channel supports real-time authorization (required for WALLET funding). */
   readonly remoteAuth?: RemoteAuthHandler;
+  /** Upstream can issue single-use cards (one successful transaction, then unusable). */
+  readonly supportsSingleUse?: boolean;
 
   /** Throws WebhookVerificationError when the signature is invalid. */
   parseWebhook(req: WebhookRequest): NormalizedEvent;
+
+  /** Cheap authenticated call used by the admin console's "test connection". Throws on failure. */
+  testConnection?(): Promise<void>;
 }
 
 export class ProviderError extends Error {

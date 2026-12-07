@@ -8,6 +8,9 @@ import type { CardService } from './cards.ts';
 import type { CardholderService } from './cardholders.ts';
 import type { TransactionService } from './transactions.ts';
 
+/** How far back a card.activity hint pulls transaction events. */
+const ACTIVITY_LOOKBACK_MS = 30 * 24 * 3600_000;
+
 export type WebhookOutcome = 'processed' | 'duplicate' | 'ignored';
 
 export class WebhookService {
@@ -57,11 +60,20 @@ export class WebhookService {
   private async dispatch(provider: string, event: NormalizedEvent): Promise<WebhookOutcome> {
     switch (event.kind) {
       case 'cardholder.status':
-        return this.cardholders.applyStatus(provider, event.providerCardholderId, event.status) ? 'processed' : 'ignored';
+        return this.cardholders.applyStatus(provider, event.providerCardholderId, event.status, event.type) ? 'processed' : 'ignored';
       case 'card.status':
         return (await this.cards.applyProviderStatus(provider, event.providerCardId, event.status)) ? 'processed' : 'ignored';
       case 'card.transaction_event':
         return this.transactions.applyEvent(provider, event.event).applied ? 'processed' : 'ignored';
+      case 'card.reissued':
+        return this.cards.applyReissue(provider, event.providerCardId, event.maskedPan) ? 'processed' : 'ignored';
+      case 'card.activity': {
+        const card = this.cards.findByProviderId(provider, event.providerCardId);
+        if (!card) return 'ignored';
+        // Pull the authoritative transaction events; applying them is idempotent.
+        await this.transactions.syncCard(card.id, new Date(Date.now() - ACTIVITY_LOOKBACK_MS).toISOString());
+        return 'processed';
+      }
       case 'other':
         return 'ignored';
     }

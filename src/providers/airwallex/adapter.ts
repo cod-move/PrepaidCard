@@ -1,16 +1,18 @@
-import type {
-  CardIssuingProvider,
-  CreateCardInput,
-  CreateCardholderInput,
-  ListTransactionEventsParams,
-  NormalizedEvent,
-  ProviderCard,
-  ProviderCardholder,
-  ProviderRemainingLimits,
-  SensitiveCardDetails,
-  UpdateCardInput,
-  UpdateCardholderInput,
-  WebhookRequest,
+import {
+  ProviderError,
+  type CardDetailsFrame,
+  type CardIssuingProvider,
+  type CreateCardInput,
+  type CreateCardholderInput,
+  type ListTransactionEventsParams,
+  type NormalizedEvent,
+  type ProviderCard,
+  type ProviderCardholder,
+  type ProviderRemainingLimits,
+  type SensitiveCardDetails,
+  type UpdateCardInput,
+  type UpdateCardholderInput,
+  type WebhookRequest,
 } from '../types.ts';
 import type { TransactionEvent } from '../../domain/types.ts';
 import { AirwallexRemoteAuth } from './remoteAuth.ts';
@@ -35,27 +37,67 @@ import {
 import { normalizeAirwallexEvent, verifyAirwallexWebhook } from './webhook.ts';
 
 export interface AirwallexAdapterOptions extends AirwallexClientOptions {
+  /** Channel name (default 'airwallex'); use distinct names to run several Airwallex accounts. */
+  name?: string;
   webhookSecret: string;
   /** program.purpose for new cards. COMMERCIAL unless your account is approved for CONSUMER. */
   programPurpose?: AwxProgramPurpose;
   /** shared_secret returned by POST /api/v1/issuing/config/update when remote_auth is initialised. */
   remoteAuthSecret?: string;
+  /**
+   * How users see full card details. 'iframe' (default): Airwallex-hosted secure iframe, card data never
+   * touches this platform, no PCI DSS scope; needs "PAN delegation" enabled by your Airwallex account manager.
+   * 'api': GET /cards/{id}/details returns PAN/CVV to this server; only if you are PCI DSS compliant.
+   */
+  cardDetails?: 'iframe' | 'api';
+  /** Host of the secure iframe. */
+  pciIframeOrigin?: string;
 }
+
+export const AIRWALLEX_PCI_IFRAME_ORIGIN = 'https://airwallex.com';
+
+/** Airwallex iframe langKey values (docs: retrieve-sensitive-card-details/secure-iframes). */
+const IFRAME_LANGS = new Set(['en', 'en-US', 'zh', 'zh-Hant', 'fr', 'de', 'es', 'es-419', 'es-MX', 'pt-BR', 'ja', 'ko']);
+
+/** Styling passed in the iframe hash; only Airwallex's allow-listed CSS properties are accepted. */
+const IFRAME_RULES = {
+  '.details': { fontFamily: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif', fontSize: '15px', color: '#1f2328' },
+  '.details__label': { color: '#6b7280', fontSize: '12px' },
+  '.details__value': { fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace', letterSpacing: '0.06em' },
+};
 
 const BASE = '/api/v1/issuing';
 
 export class AirwallexAdapter implements CardIssuingProvider {
-  readonly name = 'airwallex';
+  readonly name: string;
   private readonly client: AirwallexClient;
   private readonly webhookSecret: string;
   private readonly programPurpose: AwxProgramPurpose;
   readonly remoteAuth: AirwallexRemoteAuth | undefined;
+  /** authorization_controls.allowed_transaction_count = SINGLE */
+  readonly supportsSingleUse = true;
+  readonly createCardDetailsFrame?: (id: string, opts: { lang?: string }) => Promise<CardDetailsFrame>;
+  readonly frameOrigins?: readonly string[];
+  private readonly cardDetails: 'iframe' | 'api';
+  private readonly pciIframeOrigin: string;
 
   constructor(opts: AirwallexAdapterOptions) {
+    this.name = opts.name ?? 'airwallex';
     this.client = new AirwallexClient(opts);
     this.webhookSecret = opts.webhookSecret;
     this.programPurpose = opts.programPurpose ?? 'COMMERCIAL';
+    this.cardDetails = opts.cardDetails ?? 'iframe';
+    this.pciIframeOrigin = (opts.pciIframeOrigin ?? AIRWALLEX_PCI_IFRAME_ORIGIN).replace(/\/+$/, '');
+    if (this.cardDetails === 'iframe') {
+      this.createCardDetailsFrame = (id, o) => this.cardDetailsFrame(id, o);
+      this.frameOrigins = [new URL(this.pciIframeOrigin).origin];
+    }
     this.remoteAuth = opts.remoteAuthSecret ? new AirwallexRemoteAuth({ sharedSecret: opts.remoteAuthSecret, now: opts.now }) : undefined;
+  }
+
+  /** GET /issuing/config: authenticates and checks the account has Issuing access. */
+  async testConnection(): Promise<void> {
+    await this.client.get(`${BASE}/config`);
   }
 
   async createCardholder(input: CreateCardholderInput): Promise<ProviderCardholder> {
@@ -85,7 +127,26 @@ export class AirwallexAdapter implements CardIssuingProvider {
   }
 
   async getSensitiveDetails(id: string): Promise<SensitiveCardDetails> {
+    if (this.cardDetails !== 'api') {
+      // Keep the platform out of PCI scope: raw PAN only when explicitly configured.
+      throw new ProviderError({ provider: this.name, message: 'Raw card details are disabled (AIRWALLEX_CARD_DETAILS=iframe)', code: 'pan_api_disabled', retryable: false });
+    }
     return fromSensitiveDetails(await this.client.get<AwxSensitiveDetails>(`${BASE}/cards/${encodeURIComponent(id)}/details`));
+  }
+
+  /** POST /issuing/pantokens/create → one-minute token for https://airwallex.com/issuing/pci/v2/{card_id}/details#{hash}. */
+  private async cardDetailsFrame(id: string, opts: { lang?: string }): Promise<CardDetailsFrame> {
+    const res = await this.client.post<{ token: string; expires_at?: string }>(`${BASE}/pantokens/create`, { card_id: id });
+    if (!res.token) throw new ProviderError({ provider: this.name, message: 'Airwallex returned no PAN token', retryable: true });
+    const lang = opts.lang && IFRAME_LANGS.has(opts.lang) ? opts.lang : undefined;
+    // Only token, rules and langKey are accepted in the hash; anything else fails with invalid_hash_format.
+    const hash = encodeURIComponent(JSON.stringify({ token: res.token, rules: IFRAME_RULES, ...(lang ? { langKey: lang } : {}) }));
+    const parsed = res.expires_at ? Date.parse(res.expires_at.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')) : NaN;
+    return {
+      url: `${this.pciIframeOrigin}/issuing/pci/v2/${encodeURIComponent(id)}/details#${hash}`,
+      messagePrefix: `${id}:details:`,
+      expiresAt: new Date(Number.isFinite(parsed) ? parsed : Date.now() + 60_000).toISOString(),
+    };
   }
 
   async getRemainingLimits(id: string): Promise<ProviderRemainingLimits> {

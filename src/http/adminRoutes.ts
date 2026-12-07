@@ -1,0 +1,411 @@
+// Admin console API (/admin/api/*). Same session cookie as the web app; the account must have role=admin.
+// Money and pricing changes additionally need a fresh second factor (step-up), and every write is audited.
+
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import type { Services } from '../app.ts';
+import { AppError } from '../errors.ts';
+import type { User } from '../services/users.ts';
+import { isElevated, sessionHook, stepUpRequired } from './appRoutes.ts';
+import { currency } from './routes.ts';
+import { amountRangeSchema, bepusdtSchema, cardLimitSchema, smtpSchema } from '../services/settings.ts';
+import { CHANNEL_TYPES } from '../services/channels.ts';
+import { CARD_TYPES, FEE_KINDS, type CardProduct } from '../services/fees.ts';
+
+const idParam = z.object({ id: z.uuid() });
+const page = z.object({
+  q: z.string().trim().max(100).optional(),
+  status: z.string().max(20).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+const feeKind = z.enum(FEE_KINDS);
+const ruleBody = z.object({
+  kind: feeKind,
+  productId: z.uuid().nullish(),
+  currency: currency.nullish(),
+  userId: z.uuid().nullish(),
+  fixedAmount: z.number().int().min(0).max(100_000_000).default(0),
+  rateBps: z.number().int().min(0).max(10_000).default(0),
+});
+const productBody = z.object({
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(200).nullish(),
+  bin: z.string().trim().regex(/^([0-9]{6}([0-9]{2})?)?$/, 'BIN 必须是 6 位或 8 位数字').nullish(),
+  /** Issuing channel; omitted on update = unchanged, null = the default channel. */
+  provider: z.string().max(40).nullish(),
+  enabled: z.boolean().default(true),
+  sortOrder: z.number().int().min(0).max(9999).default(0),
+  /** Regular cards, single-use cards, or both; omitted on update = unchanged. */
+  cardTypes: z.enum(CARD_TYPES).optional(),
+  /** Product's own amount ranges (minor units); a missing kind uses the platform default. Omitted = unchanged. */
+  limits: z.object({ regular: amountRangeSchema.optional(), singleUse: amountRangeSchema.optional() }).optional(),
+  /** Product's own fees; omit a field to leave it, null to fall back to the platform default. */
+  fees: z
+    .object({
+      issueFee: z.object({ currency, amount: z.number().int().min(0).max(100_000_000) }).nullish(),
+      /** Single-use cards' issue fee; null = same as the regular resolution (single-use default, else issue fee). */
+      singleUseIssueFee: z.object({ currency, amount: z.number().int().min(0).max(100_000_000) }).nullish(),
+      fxRateBps: z.number().int().min(0).max(10_000).nullish(),
+    })
+    .optional(),
+});
+const channelParam = z.object({ name: z.string().max(40) });
+const channelBody = z.object({
+  displayName: z.string().trim().min(1, '请填写名称').max(40),
+  sortOrder: z.number().int().min(0).max(9999).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  /** Allow single-use cards on this channel (only if the adapter supports them). */
+  singleUse: z.boolean().optional(),
+});
+const reason = z.string().trim().min(2, '请填写原因').max(200);
+
+/** Codes in mail subjects (e.g. step-up OTPs) are never shown to admins. */
+const redactSubject = (s: string) => s.replace(/[0-9]{6}/g, '••••••');
+
+export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
+  app.addHook('onRequest', sessionHook(s, () => false));
+  app.addHook('preHandler', async (req, reply) => {
+    if (req.user?.role !== 'admin') return reply.status(403).send({ error: { code: 'forbidden', message: '需要管理员权限' } });
+  });
+
+  const admin = (req: FastifyRequest): User => req.user!;
+  const elevated = (req: FastifyRequest) => {
+    if (!isElevated(req)) throw stepUpRequired();
+  };
+  const audit = (req: FastifyRequest, action: string, target: { type?: string; id?: string }, detail: unknown = null) =>
+    s.admin.audit(admin(req).id, action, target, detail, req.ip);
+
+  app.get('/overview', async () => {
+    const users = s.users.search(undefined, 1, 0).total;
+    return {
+      users,
+      cards: s.cards.countByStatus(),
+      wallets: s.wallet.totals(),
+      feeRevenue: s.wallet.feeRevenue(),
+      reviewCount: s.transactions.list({ review: true, limit: 1 }).total,
+      kycPending: s.kyc.countPending(),
+    };
+  });
+
+  // ---------- users ----------
+  app.get('/users', async (req) => {
+    const q = page.parse(req.query);
+    return s.users.search(q.q, q.limit, q.offset);
+  });
+  app.get('/users/:id', async (req) => {
+    const { id } = idParam.parse(req.params);
+    return {
+      user: s.users.get(id),
+      cardholders: s.cardholders.listByUser(id),
+      kyc: s.kyc.listByUser(id),
+      balances: s.wallet.balances(id),
+      cards: s.cards.listByUser(id),
+      ledger: s.wallet.entries(id, 50),
+      feeRules: s.fees.listRules({ userId: id }),
+    };
+  });
+  app.post('/users/:id/adjust', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    s.users.get(id);
+    const body = z.object({ currency, amount: z.number().int().min(-100_000_000).max(100_000_000), reason }).parse(req.body);
+    return s.admin.adjustBalance(admin(req).id, id, body.currency, body.amount, body.reason, req.ip);
+  });
+  app.post('/users/:id/max-cards', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const limit = z.number().int().min(0).max(1000).nullable().optional();
+    const body = z.object({ maxCards: limit, maxSingleUseCards: limit }).parse(req.body);
+    const user = s.users.setMaxCards(id, { regular: body.maxCards, singleUse: body.maxSingleUseCards });
+    audit(req, 'user.max_cards', { type: 'user', id }, body);
+    return user;
+  });
+  app.post('/users/:id/disable', async (req) => {
+    const { id } = idParam.parse(req.params);
+    if (id === admin(req).id) throw new AppError(400, 'cannot_disable_self', '不能停用自己的账户');
+    const body = z.object({ reason }).parse(req.body);
+    const user = s.users.setDisabled(id, true);
+    audit(req, 'user.disable', { type: 'user', id }, body);
+    return user;
+  });
+  app.post('/users/:id/enable', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const user = s.users.setDisabled(id, false);
+    audit(req, 'user.enable', { type: 'user', id });
+    return user;
+  });
+
+  // ---------- real-name verification (platform KYC) ----------
+  app.get('/kyc', async (req) => {
+    const q = page.parse(req.query);
+    return s.kyc.list({ status: q.status, q: q.q, limit: q.limit, offset: q.offset });
+  });
+  app.get('/kyc/:id', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const sub = s.kyc.get(id);
+    // Reading someone's identity is itself audited.
+    audit(req, 'kyc.view', { type: 'kyc', id });
+    return {
+      submission: sub,
+      identity: s.kyc.identity(id),
+      documents: s.kyc.documents(id),
+      user: s.users.get(sub.userId),
+      cardholders: s.cardholders.listByUser(sub.userId),
+      history: s.kyc.listByUser(sub.userId).filter((h) => h.id !== id),
+    };
+  });
+  app.get('/kyc/:id/documents/:docId', async (req, reply) => {
+    const { id, docId } = z.object({ id: z.uuid(), docId: z.uuid() }).parse(req.params);
+    const doc = s.kyc.document(id, docId);
+    audit(req, 'kyc.view_document', { type: 'kyc', id }, { document: docId, kind: doc.kind });
+    return reply
+      .header('Content-Type', doc.mime)
+      .header('Cache-Control', 'no-store')
+      .header('Content-Disposition', 'inline')
+      .header('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox")
+      .send(doc.data);
+  });
+  app.post('/kyc/:id/approve', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const sub = s.kyc.approve(id, admin(req).id);
+    audit(req, 'kyc.approve', { type: 'kyc', id }, { userId: sub.userId });
+    // Push to every channel; per-channel failures are recorded and can be retried.
+    const sync = await s.cardholders.syncIdentity(sub.userId);
+    return { submission: sub, sync };
+  });
+  app.post('/kyc/:id/reject', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const body = z.object({ reason }).parse(req.body);
+    const sub = s.kyc.reject(id, admin(req).id, body.reason);
+    audit(req, 'kyc.reject', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
+    return { submission: sub };
+  });
+  app.post('/users/:id/kyc-sync', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const sync = await s.cardholders.syncIdentity(id);
+    audit(req, 'kyc.sync', { type: 'user', id }, { results: sync.map((r) => ({ provider: r.cardholder.provider, error: r.error ?? null })) });
+    return { sync };
+  });
+
+  // ---------- cards ----------
+  app.get('/cards', async (req) => {
+    const q = page.parse(req.query);
+    return s.cards.list({ status: q.status, q: q.q, limit: q.limit, offset: q.offset });
+  });
+  for (const action of ['freeze', 'unfreeze', 'close'] as const) {
+    app.post(`/cards/:id/${action}`, async (req) => {
+      const { id } = idParam.parse(req.params);
+      const card = await s.cards[action](id);
+      audit(req, `card.${action}`, { type: 'card', id });
+      return card;
+    });
+  }
+
+  // ---------- transactions ----------
+  app.get('/transactions', async (req) => {
+    const q = page.extend({ review: z.enum(['1', '0']).optional(), userId: z.uuid().optional() }).parse(req.query);
+    return s.transactions.list({ review: q.review === '1', userId: q.userId, limit: q.limit, offset: q.offset });
+  });
+  app.post('/transactions/:id/resolve', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const { note } = z.object({ note: reason }).parse(req.body);
+    const tx = s.transactions.resolveReview(id, admin(req).id, note);
+    audit(req, 'transaction.resolve', { type: 'transaction', id }, { note });
+    return tx;
+  });
+
+  // ---------- issuing channels ----------
+  app.get('/channels', async () => ({ items: s.channels.list(), defaultChannel: s.providers.defaultNameOf(), creatableTypes: s.channels.creatableTypes() }));
+  app.post('/channels', async (req, reply) => {
+    elevated(req);
+    const body = channelBody.extend({ name: z.string(), type: z.enum(CHANNEL_TYPES) }).parse(req.body);
+    let ch = s.channels.create({ name: body.name, type: body.type, displayName: body.displayName, config: body.config ?? {} });
+    if (body.singleUse === false) ch = s.channels.update(ch.name, { singleUse: false });
+    audit(req, 'channel.create', { type: 'channel', id: ch.name }, { type: ch.type, displayName: ch.displayName, config: ch.config });
+    return reply.status(201).send(ch);
+  });
+  app.post('/channels/:name', async (req) => {
+    elevated(req);
+    const { name } = channelParam.parse(req.params);
+    const body = channelBody.partial().parse(req.body);
+    const ch = s.channels.update(name, body);
+    // Secrets never reach the audit log: only which ones were changed.
+    const changed = Object.entries(body.config ?? {}).filter(([k, v]) => /secret|key/i.test(k) && v).map(([k]) => k);
+    audit(req, 'channel.update', { type: 'channel', id: name }, { displayName: body.displayName, sortOrder: body.sortOrder, singleUse: body.singleUse, config: ch.config, secretsChanged: changed });
+    return ch;
+  });
+  app.post('/channels/:name/enable', async (req) => {
+    elevated(req);
+    const { name } = channelParam.parse(req.params);
+    audit(req, 'channel.enable', { type: 'channel', id: name });
+    return s.channels.setEnabled(name, true);
+  });
+  app.post('/channels/:name/disable', async (req) => {
+    elevated(req);
+    const { name } = channelParam.parse(req.params);
+    const body = z.object({ reason }).parse(req.body);
+    const ch = s.channels.setEnabled(name, false);
+    audit(req, 'channel.disable', { type: 'channel', id: name }, body);
+    return ch;
+  });
+  app.post('/channels/:name/default', async (req) => {
+    elevated(req);
+    const { name } = channelParam.parse(req.params);
+    const ch = s.channels.setDefault(name);
+    audit(req, 'channel.default', { type: 'channel', id: name });
+    return ch;
+  });
+  app.post('/channels/:name/delete', async (req) => {
+    elevated(req);
+    const { name } = channelParam.parse(req.params);
+    s.channels.remove(name);
+    audit(req, 'channel.delete', { type: 'channel', id: name });
+    return { ok: true };
+  });
+  app.post('/channels/:name/test', async (req) => {
+    const { name } = channelParam.parse(req.params);
+    try {
+      return await s.channels.test(name);
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // ---------- card products & fees ----------
+  const productView = (p: CardProduct) => ({
+    ...p,
+    channel: s.cards.channelOf(p),
+    fees: s.fees.productFees(p.id),
+    /** The product's channel issues single-use cards right now. */
+    singleUseAvailable: s.providers.singleUse(s.cards.channelOf(p)),
+    /** Ranges in effect (own or platform default). */
+    ranges: { regular: s.cards.amountRange(p, 'regular'), singleUse: s.cards.amountRange(p, 'singleUse') },
+  });
+  const saveProduct = (req: FastifyRequest, id?: string) => {
+    const { fees, ...body } = productBody.parse(req.body);
+    if (body.provider && !s.providers.has(body.provider)) throw new AppError(400, 'unknown_channel', `渠道 ${body.provider} 不存在`);
+    // Cards already issued stay on their channel; moving a product only affects new cards.
+    if (id && body.provider === undefined) body.provider = s.fees.getProduct(id).provider;
+    if (!id && !body.provider) throw new AppError(400, 'channel_required', '请选择发卡渠道');
+    const types = body.cardTypes ?? (id ? s.fees.getProduct(id).cardTypes : 'ALL');
+    if (types === 'SINGLE_USE' && !s.providers.singleUse(body.provider ?? s.providers.defaultNameOf())) {
+      throw new AppError(400, 'single_use_unavailable', '所选渠道不支持（或未开启）一次性卡');
+    }
+    const p = s.fees.saveProduct({ ...(id ? { id } : {}), ...body });
+    if (fees) s.fees.setProductFees(p.id, fees);
+    return productView(p);
+  };
+  app.get('/products', async () => ({ items: s.fees.listProducts().map(productView) }));
+  app.post('/products', async (req, reply) => {
+    elevated(req);
+    const p = saveProduct(req);
+    audit(req, 'product.create', { type: 'product', id: p.id }, p);
+    return reply.status(201).send(p);
+  });
+  app.post('/products/:id', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const p = saveProduct(req, id);
+    audit(req, 'product.update', { type: 'product', id }, p);
+    return p;
+  });
+
+  app.get('/fee-rules', async (req) => {
+    const q = z.object({ kind: feeKind.optional(), userId: z.uuid().optional(), scope: z.enum(['global', 'user', 'all']).default('all') }).parse(req.query);
+    return { items: s.fees.listRules({ kind: q.kind, userId: q.userId ?? (q.scope === 'global' ? null : undefined) }).filter((r) => q.scope !== 'user' || r.userId) };
+  });
+  app.post('/fee-rules', async (req) => {
+    elevated(req);
+    const body = ruleBody.parse(req.body);
+    if (body.userId) s.users.get(body.userId);
+    const rule = s.fees.upsertRule(body);
+    audit(req, 'fee_rule.upsert', { type: 'fee_rule', id: rule.id }, rule);
+    return rule;
+  });
+  app.post('/fee-rules/:id/delete', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const rule = s.fees.deleteRule(id);
+    audit(req, 'fee_rule.delete', { type: 'fee_rule', id }, rule);
+    return { ok: true };
+  });
+
+  // ---------- deposit orders ----------
+  app.get('/deposits', async (req) => {
+    const q = page.parse(req.query);
+    return s.deposits.list({ status: q.status, q: q.q, limit: q.limit, offset: q.offset });
+  });
+  app.post('/deposits/:id/mark-paid', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const body = z.object({ txId: z.string().trim().max(200).optional(), reason }).parse(req.body);
+    const before = s.deposits.get(id);
+    if (before.status === 'PAID') throw new AppError(409, 'already_paid', '订单已到账');
+    const result = s.deposits.markPaid(id, { txId: body.txId || null, paidBy: admin(req).id });
+    audit(req, 'deposit.mark_paid', { type: 'deposit', id }, { ...body, amount: before.amount, currency: before.currency, previousStatus: before.status });
+    return result;
+  });
+
+  // ---------- system settings ----------
+  const settingsView = () => ({
+    smtp: { ...s.settings.view('smtp'), activeSource: s.mailer.source },
+    cards: s.settings.view('cards'),
+    bepusdt: { ...s.settings.view('bepusdt'), notifyUrl: s.deposits.notifyUrl('bepusdt') },
+    deposits: s.deposits.options(),
+  });
+  app.get('/settings', async () => settingsView());
+  // Secret fields: omit to keep, '' to clear. They never appear in responses or the audit log.
+  const strip = (o: Record<string, unknown>, f: string) => {
+    const { [f]: secret, ...rest } = o;
+    return { ...rest, ...(secret !== undefined ? { [`${f}Changed`]: true } : {}) };
+  };
+  app.post('/settings/smtp', async (req) => {
+    elevated(req);
+    const body = smtpSchema.extend({ password: z.string().max(500).optional() }).parse(req.body);
+    if (body.enabled && !body.host) throw new AppError(400, 'smtp_host_required', '启用 SMTP 需要填写服务器地址');
+    s.settings.set('smtp', body, admin(req).id);
+    audit(req, 'settings.smtp', { type: 'settings', id: 'smtp' }, strip(body, 'password'));
+    return settingsView();
+  });
+  app.post('/settings/smtp/test', async (req) => {
+    elevated(req);
+    const { to } = z.object({ to: z.email('请输入有效的邮箱') }).parse(req.body);
+    try {
+      await s.mailer.sendTest(to, 'VCard');
+    } catch (err) {
+      throw new AppError(502, 'smtp_failed', `发送失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    audit(req, 'settings.smtp_test', { type: 'settings', id: 'smtp' }, { to });
+    return { ok: true };
+  });
+  app.post('/settings/cards', async (req) => {
+    elevated(req);
+    const body = cardLimitSchema.parse(req.body);
+    s.settings.set('cards', body, admin(req).id);
+    audit(req, 'settings.cards', { type: 'settings', id: 'cards' }, body);
+    return settingsView();
+  });
+  app.post('/settings/bepusdt', async (req) => {
+    elevated(req);
+    const body = bepusdtSchema.extend({ token: z.string().max(500).optional() }).parse(req.body);
+    if (body.baseUrl && !/^https?:\/\/[^\s/]+/.test(body.baseUrl)) throw new AppError(400, 'invalid_url', 'API 地址必须以 http:// 或 https:// 开头');
+    if (body.minAmount > body.maxAmount) throw new AppError(400, 'invalid_limits', '最小金额不能大于最大金额');
+    const hasToken = body.token !== undefined ? body.token !== '' : Boolean(s.settings.secret('bepusdt', 'token'));
+    if (body.enabled && (!body.baseUrl || !hasToken)) throw new AppError(400, 'bepusdt_incomplete', '启用前请填写 API 地址和对接令牌');
+    s.settings.set('bepusdt', body, admin(req).id);
+    audit(req, 'settings.bepusdt', { type: 'settings', id: 'bepusdt' }, strip(body, 'token'));
+    return settingsView();
+  });
+
+  // ---------- mail & audit ----------
+  app.get('/emails', async (req) => {
+    const q = z.object({ to: z.string().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }).parse(req.query);
+    // Bodies hold live links and codes: admins see delivery status only.
+    return { items: s.mailer.list({ to: q.to, limit: q.limit }).map((m) => ({ ...m, subject: redactSubject(m.subject), bodyText: null })) };
+  });
+  app.get('/audit', async (req) => {
+    const q = page.parse(req.query);
+    return s.admin.auditLog(q.limit, q.offset);
+  });
+}

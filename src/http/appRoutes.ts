@@ -1,0 +1,321 @@
+// End-user web app API (/app/api/*). Session-cookie auth; every handler is scoped to the signed-in user.
+// CSRF: cookie is SameSite=Lax and every state-changing request must be application/json, which a
+// cross-site form cannot send without a CORS preflight (which we never allow).
+
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { randomUUID } from 'node:crypto';
+import QRCode from 'qrcode';
+import { z } from 'zod';
+import type { Services } from '../app.ts';
+import { AppError, notFound } from '../errors.ts';
+import { SESSION_TTL_MS } from '../services/auth.ts';
+import type { Card } from '../services/cards.ts';
+import { productAllows, type CardProduct } from '../services/fees.ts';
+import type { User } from '../services/users.ts';
+import { KYC_DOC_KINDS } from '../services/kyc.ts';
+import { cardholderIdentity, country, currency, date, minor } from './routes.ts';
+
+export const SESSION_COOKIE = 'vc_session';
+
+export interface WebAppOptions {
+  cookieSecure: boolean;
+  devTools: boolean;
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    user?: User;
+    /** Raw session token (needed to elevate the session) and step-up expiry. */
+    session?: { token: string; elevatedUntil: string | null };
+  }
+}
+
+export const stepUpRequired = () => new AppError(403, 'step_up_required', '此操作需要二次验证');
+export const isElevated = (req: FastifyRequest) => Boolean(req.session?.elevatedUntil && req.session.elevatedUntil > new Date().toISOString());
+
+/** Shared by the user and admin APIs: no-store, JSON-only writes (CSRF), and session lookup. */
+export function sessionHook(s: Services, isPublic: (url: string) => boolean) {
+  return async (req: FastifyRequest, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && !String(req.headers['content-type'] ?? '').startsWith('application/json')) {
+      return reply.status(415).send({ error: { code: 'json_required', message: 'Content-Type must be application/json' } });
+    }
+    const token = readCookie(req, SESSION_COOKIE);
+    const info = s.auth.authenticate(token);
+    if (info && token) {
+      req.user = info.user;
+      req.session = { token, elevatedUntil: info.elevatedUntil };
+    }
+    if (!req.user && !isPublic(req.url)) return reply.status(401).send({ error: { code: 'unauthenticated', message: '请先登录' } });
+  };
+}
+
+const pricingFor = (s: Services, userId: string, cur: string) => {
+  const p = s.fees.pricing(userId, cur, (prod) => s.providers.issuable(s.cards.channelOf(prod)));
+  // What each product can issue: the card kinds it offers (single-use also needs channel support)
+  // and the amount range for each kind (the product's own, else the platform default).
+  const kinds = (product: CardProduct | null) => {
+    const channel = s.cards.channelOf(product);
+    return {
+      walletCards: s.providers.has(channel) && Boolean(s.providers.get(channel).remoteAuth),
+      regular: productAllows(product, 'regular'),
+      singleUse: productAllows(product, 'singleUse') && s.providers.singleUse(channel),
+      ranges: { regular: s.cards.amountRange(product, 'regular'), singleUse: s.cards.amountRange(product, 'singleUse') },
+    };
+  };
+  return { ...p, defaults: kinds(null), products: p.products.map((prod) => ({ ...prod, ...kinds(s.fees.getProduct(prod.id)) })) };
+};
+
+const credentials = z.object({
+  email: z.email('请输入有效的邮箱'),
+  password: z.string().min(1, '请输入密码').max(128),
+});
+
+const issueCard = z.object({
+  idempotencyKey: z.string().min(8).max(100).default(() => randomUUID()),
+  currency,
+  fundingMode: z.enum(['PREFUNDED', 'WALLET']).default('PREFUNDED'),
+  amount: minor.positive().optional(),
+  perTransactionLimit: minor.positive().optional(),
+  singleUse: z.boolean().optional(),
+  nickname: z.string().trim().max(40).optional(),
+  productId: z.uuid().optional(),
+});
+const code = z.object({ code: z.string().trim().regex(/^[0-9]{6}$/, '请输入 6 位验证码') });
+const linkToken = z.object({ token: z.string().min(20).max(200) });
+
+const idParam = z.object({ id: z.uuid() });
+
+/** Platform KYC: complete identity incl. the ID document, plus the document images (base64). */
+const kycSubmission = cardholderIdentity
+  .omit({ identification: true })
+  .extend({
+    nationality: country,
+    identification: z.object({
+      type: z.enum(['PASSPORT', 'ID_CARD', 'DRIVERS_LICENSE']),
+      number: z.string().trim().min(3, '请填写证件号码').max(40).regex(/^[A-Za-z0-9 -]+$/, '证件号码格式不正确'),
+      country,
+      expiryDate: date,
+    }),
+    documents: z
+      .array(z.object({ kind: z.enum(KYC_DOC_KINDS), data: z.base64().max(7_000_000, '图片过大') }))
+      .min(1)
+      .max(KYC_DOC_KINDS.length),
+  });
+export const KYC_BODY_LIMIT = 30 * 1024 * 1024;
+
+export function readCookie(req: FastifyRequest, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return undefined;
+}
+
+export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAppOptions): void {
+  const setSession = (reply: FastifyReply, token: string) =>
+    reply.header(
+      'Set-Cookie',
+      `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}${opts.cookieSecure ? '; Secure' : ''}`,
+    );
+  const clearSession = (reply: FastifyReply) =>
+    reply.header('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${opts.cookieSecure ? '; Secure' : ''}`);
+
+  const PUBLIC = ['/app/api/auth/'];
+  app.addHook('onRequest', sessionHook(s, (url) => PUBLIC.some((p) => url.startsWith(p))));
+
+  const me = (req: FastifyRequest): User => req.user!;
+  const verified = (req: FastifyRequest): User => {
+    const u = me(req);
+    if (!u.emailVerified) throw new AppError(403, 'email_not_verified', '请先验证邮箱');
+    return u;
+  };
+  const ownCard = (req: FastifyRequest, id: string): Card => {
+    const card = s.cards.get(id);
+    if (card.userId !== me(req).id) throw notFound('Card');
+    return card;
+  };
+
+  // ---------- auth ----------
+  app.post('/auth/register', async (req, reply) => {
+    const { email, password } = credentials.parse(req.body);
+    const { user, token } = await s.auth.register(email, password, req.ip);
+    setSession(reply, token);
+    return reply.status(201).send({ user });
+  });
+  app.post('/auth/login', async (req, reply) => {
+    const { email, password } = credentials.parse(req.body);
+    const { user, token } = await s.auth.login(email, password, req.ip);
+    setSession(reply, token);
+    return { user };
+  });
+  app.post('/auth/logout', async (req, reply) => {
+    s.auth.logout(readCookie(req, SESSION_COOKIE));
+    clearSession(reply);
+    return { ok: true };
+  });
+
+  app.post('/auth/verify-email', async (req) => ({ user: s.auth.verifyEmail(linkToken.parse(req.body).token) }));
+  app.post('/auth/forgot', async (req) => {
+    const { email } = z.object({ email: z.email('请输入有效的邮箱') }).parse(req.body);
+    await s.auth.requestPasswordReset(email, req.ip);
+    // Same answer whether or not the account exists.
+    return { ok: true };
+  });
+  app.post('/auth/reset', async (req, reply) => {
+    const body = z.object({ token: z.string().min(20).max(200), password: z.string().min(1).max(128) }).parse(req.body);
+    const { user, token } = await s.auth.resetPassword(body.token, body.password);
+    setSession(reply, token);
+    return { user };
+  });
+  app.post('/me/resend-verification', async (req) => {
+    const user = me(req);
+    if (user.emailVerified) return { ok: true, alreadyVerified: true };
+    await s.auth.sendVerificationEmail(user);
+    return { ok: true };
+  });
+
+  // ---------- second factor ----------
+  app.post('/step-up/start', async (req) => s.auth.startStepUp(me(req)));
+  app.post('/step-up/verify', async (req) => s.auth.verifyStepUp(me(req), req.session!.token, code.parse(req.body).code));
+  app.post('/2fa/totp/setup', async (req) => {
+    if (!isElevated(req)) throw stepUpRequired();
+    return s.auth.beginTotpSetup(me(req));
+  });
+  app.post('/2fa/totp/confirm', async (req) => ({ user: s.auth.confirmTotpSetup(me(req), req.session!.token, code.parse(req.body).code) }));
+  app.post('/2fa/totp/disable', async (req) => {
+    if (!isElevated(req)) throw stepUpRequired();
+    return { user: s.auth.disableTotp(me(req)) };
+  });
+
+  // ---------- profile ----------
+  app.get('/me', async (req) => {
+    const user = me(req);
+    return {
+      user,
+      elevatedUntil: isElevated(req) ? req.session!.elevatedUntil : null,
+      cardholder: s.cardholders.active(user.id),
+      kyc: s.kyc.state(user.id),
+      balances: s.wallet.balances(user.id),
+      features: {
+        devTools: opts.devTools,
+        // Per product in /pricing (walletCards); this is "any channel that can issue supports it".
+        walletCards: s.channels.issuableNames().some((n) => s.providers.get(n).remoteAuth !== undefined),
+        deposits: s.deposits.options().available,
+      },
+      cardQuota: s.cards.cardQuota(user.id),
+    };
+  });
+  // Real-name verification (optional, platform-level): reviewed by staff, then pushed to every channel.
+  // Until approved, cards are non-personalized.
+  app.get('/kyc', async (req) => s.kyc.state(me(req).id));
+  app.post('/kyc', { bodyLimit: KYC_BODY_LIMIT }, async (req, reply) => {
+    const user = verified(req);
+    const { documents, ...identity } = kycSubmission.parse(req.body);
+    if (identity.identification.expiryDate <= new Date().toISOString().slice(0, 10)) throw new AppError(400, 'kyc_document_expired', '证件已过期');
+    s.kyc.submit(user.id, identity, documents.map((d) => ({ kind: d.kind, data: Buffer.from(d.data, 'base64') })));
+    return reply.status(201).send(s.kyc.state(user.id));
+  });
+  app.post('/cardholder/refresh', async (req) => {
+    const ch = s.cardholders.active(me(req).id);
+    if (!ch) throw notFound('Cardholder');
+    return s.cardholders.refresh(ch.id);
+  });
+
+  app.get('/pricing', async (req) => {
+    const { currency: cur } = z.object({ currency: currency.default('USD') }).parse(req.query);
+    return pricingFor(s, me(req).id, cur);
+  });
+
+  // ---------- cards ----------
+  app.get('/cards', async (req) => ({ items: s.cards.listByUser(me(req).id) }));
+  app.post('/cards', async (req, reply) => {
+    const user = verified(req);
+    const body = issueCard.parse(req.body);
+    // The product decides the channel. No KYC needed to start: a cardholder is created on that
+    // channel on first issue (real-name if the user passed platform KYC, else non-personalized).
+    const product = s.cards.resolveProduct(body.productId);
+    const ch = await s.cardholders.ensureForUser(user.id, user.email, s.cards.channelOf(product));
+    const card = await s.cards.issue(user.id, { ...body, productId: product?.id, cardholderId: ch.id, createdBy: user.email });
+    return reply.status(201).send(card);
+  });
+  app.get('/cards/:id', async (req) => ownCard(req, idParam.parse(req.params).id));
+  app.post('/cards/:id/freeze', async (req) => s.cards.freeze(ownCard(req, idParam.parse(req.params).id).id));
+  app.post('/cards/:id/unfreeze', async (req) => s.cards.unfreeze(ownCard(req, idParam.parse(req.params).id).id));
+  app.post('/cards/:id/close', async (req) => s.cards.close(ownCard(req, idParam.parse(req.params).id).id));
+  app.post('/cards/:id/top-up', async (req) => {
+    const card = ownCard(req, idParam.parse(req.params).id);
+    return s.cards.topUp(card.id, z.object({ amount: minor.positive() }).parse(req.body).amount);
+  });
+  app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(ownCard(req, idParam.parse(req.params).id).id));
+  app.get('/cards/:id/sensitive', async (req, reply) => {
+    const card = ownCard(req, idParam.parse(req.params).id);
+    // Card number / CVV only after a fresh second factor (5 min window).
+    if (!isElevated(req)) throw stepUpRequired();
+    // Either a one-minute secure-iframe URL (preferred) or raw details: never cache either.
+    reply.header('Cache-Control', 'no-store').header('Pragma', 'no-cache');
+    return s.cards.detailsDisplay(card.id, { lang: 'zh' });
+  });
+  app.get('/cards/:id/transactions', async (req) => ({ items: s.transactions.listByCard(ownCard(req, idParam.parse(req.params).id).id) }));
+  app.post('/cards/:id/sync', async (req) => s.transactions.syncCard(ownCard(req, idParam.parse(req.params).id).id));
+
+  // ---------- wallet top-up (payment gateway) ----------
+  app.get('/deposits/options', async () => s.deposits.options());
+  app.get('/deposits', async (req) => ({ items: s.deposits.listByUser(me(req).id) }));
+  app.post('/deposits', async (req, reply) => {
+    const user = verified(req);
+    const body = z.object({ currency, amount: minor.positive().max(1_000_000_000) }).parse(req.body);
+    return reply.status(201).send(await s.deposits.create(user.id, body.currency, body.amount));
+  });
+  const ownDeposit = (req: FastifyRequest) => {
+    const order = s.deposits.get(idParam.parse(req.params).id);
+    if (order.userId !== me(req).id) throw notFound('Deposit order');
+    return order;
+  };
+  app.get('/deposits/:id', async (req) => {
+    const order = ownDeposit(req);
+    const payQr = order.status === 'PENDING' && order.payAddress
+      ? `data:image/svg+xml;base64,${Buffer.from(await QRCode.toString(order.payAddress, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' })).toString('base64')}`
+      : null;
+    return { ...order, payQr };
+  });
+
+  app.get('/transactions', async (req) => {
+    const user = me(req);
+    const cards = new Map(s.cards.listByUser(user.id).map((c) => [c.id, c]));
+    return {
+      items: s.transactions.listByUser(user.id).map((t) => ({ ...t, card: { nickname: cards.get(t.cardId)?.nickname ?? null, maskedPan: cards.get(t.cardId)?.maskedPan ?? null } })),
+    };
+  });
+
+  // ---------- local demo helpers ----------
+  if (opts.devTools) {
+    app.post('/dev/deposit', async (req) => {
+      const body = z.object({ currency, amount: minor.positive().max(100_000_000) }).parse(req.body);
+      return s.devtools.deposit(me(req).id, body.currency, body.amount);
+    });
+    app.post('/dev/cards/:id/simulate', async (req) => {
+      const card = ownCard(req, idParam.parse(req.params).id);
+      const body = z
+        .object({
+          amount: minor.positive(),
+          merchantName: z.string().trim().min(1).max(60),
+          merchantCurrency: currency.optional(),
+          mcc: z.string().regex(/^\d{4}$/),
+          outcome: z.enum(['clear', 'pending', 'reverse', 'refund']).default('clear'),
+        })
+        .parse(req.body);
+      return s.devtools.simulate(me(req).id, card.id, body);
+    });
+    // Mock gateway only: pretend the payment arrived.
+    app.post('/dev/deposits/:id/simulate-paid', async (req) => {
+      const order = ownDeposit(req);
+      if (order.gateway !== 'mock') throw new AppError(400, 'not_mock', '只有模拟支付订单可以模拟到账');
+      return s.deposits.markPaid(order.id, { txId: `dev-${randomUUID().slice(0, 8)}`, paidBy: 'gateway' });
+    });
+    // Local mail viewer: no SMTP in dev, so verification / reset / OTP emails are read here.
+    app.get('/dev/outbox', async (req) => ({ items: s.mailer.list({ to: me(req).email, limit: 20 }) }));
+  }
+}

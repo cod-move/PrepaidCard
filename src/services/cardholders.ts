@@ -3,7 +3,8 @@ import type { CardholderStatus, CardholderType } from '../domain/types.ts';
 import { nowIso, type Db } from '../db/database.ts';
 import { conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import type { CreateCardholderInput, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
+import type { CardholderIdentity, CreateCardholderInput, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
+import type { KycIdentity } from './kyc.ts';
 import type { UserService } from './users.ts';
 
 export interface Cardholder {
@@ -14,6 +15,10 @@ export interface Cardholder {
   type: CardholderType;
   email: string;
   status: CardholderStatus;
+  /** Set when a DELEGATE asked to become INDIVIDUAL; cleared by the type flipping to INDIVIDUAL. */
+  upgradeRequestedAt: string | null;
+  /** Last error pushing the platform's approved identity to this channel (admin can retry). */
+  syncError: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -26,6 +31,8 @@ interface Row {
   type: CardholderType;
   email: string;
   status: CardholderStatus;
+  upgrade_requested_at: string | null;
+  sync_error?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -38,6 +45,8 @@ const toCardholder = (r: Row): Cardholder => ({
   type: r.type,
   email: r.email,
   status: r.status,
+  upgradeRequestedAt: r.type === 'DELEGATE' ? r.upgrade_requested_at : null,
+  syncError: r.sync_error ?? null,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -46,17 +55,21 @@ export class CardholderService {
   private readonly db: Db;
   private readonly providers: ProviderRegistry;
   private readonly users: UserService;
+  /** Platform KYC: the user's approved identity, or null. */
+  private readonly identityOf: (userId: string) => KycIdentity | null;
 
-  constructor(db: Db, providers: ProviderRegistry, users: UserService) {
+  constructor(db: Db, providers: ProviderRegistry, users: UserService, identityOf: (userId: string) => KycIdentity | null = () => null) {
     this.db = db;
     this.providers = providers;
     this.users = users;
+    this.identityOf = identityOf;
   }
 
   /** One live cardholder per (user, provider). KYC data is forwarded upstream and not stored here. */
   async create(userId: string, input: CreateCardholderInput, providerName?: string): Promise<Cardholder> {
     this.users.get(userId);
     const provider = providerName ? this.providers.get(providerName) : this.providers.default();
+    if (!this.providers.issuable(provider.name)) throw conflict('channel_disabled', '该发卡渠道已暂停开卡');
     const existing = this.db
       .prepare(`SELECT id FROM cardholders WHERE user_id = ? AND provider = ? AND status != 'DELETED'`)
       .get(userId, provider.name);
@@ -72,6 +85,7 @@ export class CardholderService {
       type: input.type,
       email: input.email,
       status: upstream.status,
+      upgrade_requested_at: null,
       created_at: now,
       updated_at: now,
     };
@@ -82,6 +96,48 @@ export class CardholderService {
       )
       .run(row.id, row.user_id, row.provider, row.provider_cardholder_id, row.type, row.email, row.status, upstream.rawStatus, now, now);
     return toCardholder(row);
+  }
+
+  /** The user's live cardholder on a channel (default: the default channel), or null. */
+  active(userId: string, channel?: string): Cardholder | null {
+    const provider = channel ?? this.providers.defaultNameOf();
+    return this.listByUser(userId).filter((c) => c.provider === provider && c.status !== 'DELETED').at(-1) ?? null;
+  }
+
+  /**
+   * Cardholder used for issuing on the default channel, created on demand: INDIVIDUAL from the
+   * platform-approved identity when the user passed KYC, otherwise a non-personalized DELEGATE (no KYC).
+   */
+  async ensureForUser(userId: string, email: string, channel?: string): Promise<Cardholder> {
+    const existing = this.active(userId, channel);
+    if (existing) return existing;
+    const identity = this.identityOf(userId);
+    return this.create(userId, identity ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
+  }
+
+  /**
+   * Push the platform-approved identity to every live DELEGATE cardholder of the user, on every channel
+   * (the upstream keeps it DELEGATE, and usable, until its own check passes; cards already issued keep
+   * their non-personalized form). Channels without a cardholder get an INDIVIDUAL one on first issue.
+   * Failures are recorded per cardholder and returned, never thrown, so one channel cannot block another.
+   */
+  async syncIdentity(userId: string): Promise<{ cardholder: Cardholder; error?: string }[]> {
+    const identity = this.identityOf(userId);
+    if (!identity) return [];
+    const out: { cardholder: Cardholder; error?: string }[] = [];
+    for (const ch of this.listByUser(userId)) {
+      if (ch.type !== 'DELEGATE' || ch.status === 'DELETED' || ch.status === 'DISABLED') continue;
+      try {
+        const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...toProviderIdentity(identity), type: 'INDIVIDUAL' });
+        this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);
+        out.push({ cardholder: this.saveStatus(ch.id, upstream) });
+      } catch (err) {
+        const error = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+        this.db.prepare('UPDATE cardholders SET sync_error = ?, updated_at = ? WHERE id = ?').run(error, nowIso(), ch.id);
+        out.push({ cardholder: this.get(ch.id), error });
+      }
+    }
+    return out;
   }
 
   get(id: string): Cardholder {
@@ -108,7 +164,12 @@ export class CardholderService {
   }
 
   /** Called by the webhook pipeline. Returns false when the cardholder is unknown locally. */
-  applyStatus(provider: string, providerCardholderId: string, status: CardholderStatus): boolean {
+  applyStatus(provider: string, providerCardholderId: string, status: CardholderStatus, type?: CardholderType): boolean {
+    if (type) {
+      this.db
+        .prepare('UPDATE cardholders SET type = ?, updated_at = ? WHERE provider = ? AND provider_cardholder_id = ?')
+        .run(type, nowIso(), provider, providerCardholderId);
+    }
     const res = this.db
       .prepare('UPDATE cardholders SET status = ?, raw_status = ?, updated_at = ? WHERE provider = ? AND provider_cardholder_id = ?')
       .run(status, status, nowIso(), provider, providerCardholderId);
@@ -117,8 +178,15 @@ export class CardholderService {
 
   private saveStatus(id: string, upstream: ProviderCardholder): Cardholder {
     this.db
-      .prepare('UPDATE cardholders SET status = ?, raw_status = ?, updated_at = ? WHERE id = ?')
-      .run(upstream.status, upstream.rawStatus, nowIso(), id);
+      .prepare('UPDATE cardholders SET status = ?, raw_status = ?, type = COALESCE(?, type), updated_at = ? WHERE id = ?')
+      .run(upstream.status, upstream.rawStatus, upstream.type ?? null, nowIso(), id);
     return this.get(id);
   }
+}
+
+/** Platform identity → what an upstream cardholder takes (document images stay on the platform). */
+function toProviderIdentity(i: KycIdentity): CardholderIdentity & { mobileNumber?: string } {
+  const { identification, ...rest } = i;
+  const { frontFileId: _f, backFileId: _b, ...doc } = identification;
+  return { ...rest, identification: doc };
 }

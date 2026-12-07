@@ -7,6 +7,18 @@ const schema = z
     PLATFORM_API_KEY: z.string().min(8, 'PLATFORM_API_KEY must be at least 8 characters'),
     DATABASE_PATH: z.string().default('./data/app.db'),
     DEFAULT_PROVIDER: z.string().default('mock'),
+    // Web app session cookie: set true behind HTTPS.
+    COOKIE_SECURE: z.enum(['true', 'false']).default('false'),
+    // Encrypts TOTP secrets at rest. Falls back to a key derived from PLATFORM_API_KEY (set it in production!).
+    APP_SECRET: z.string().min(16, 'APP_SECRET must be at least 16 characters').optional(),
+    // Base URL used in email links, e.g. https://cards.example.com
+    PUBLIC_BASE_URL: z.url().optional(),
+    // smtp(s)://user:pass@host:port — unset = emails are only recorded in the outbox (dev).
+    SMTP_URL: z.string().optional(),
+    MAIL_FROM: z.string().default('VCard <no-reply@localhost>'),
+    APP_NAME: z.string().default('VCard'),
+    // Demo helpers (test top-up, simulated card payments). Defaults to on only when mock is the default provider.
+    ENABLE_DEV_TOOLS: z.enum(['true', 'false']).optional(),
     ENABLE_MOCK_PROVIDER: z
       .enum(['true', 'false'])
       .optional()
@@ -20,6 +32,8 @@ const schema = z
     AIRWALLEX_WEBHOOK_SECRET: z.string().optional(),
     // shared_secret from POST /api/v1/issuing/config/update (remote_auth). Enables WALLET cards.
     AIRWALLEX_REMOTE_AUTH_SECRET: z.string().optional(),
+    AIRWALLEX_CARD_DETAILS: z.enum(['iframe', 'api']).default('iframe'),
+    AIRWALLEX_PCI_IFRAME_ORIGIN: z.url().default('https://airwallex.com'),
     AIRWALLEX_PROGRAM_PURPOSE: z.enum(['COMMERCIAL', 'CONSUMER']).default('COMMERCIAL'),
   })
   .transform((env) => ({
@@ -28,6 +42,13 @@ const schema = z
     platformApiKey: env.PLATFORM_API_KEY,
     databasePath: env.DATABASE_PATH,
     defaultProvider: env.DEFAULT_PROVIDER,
+    cookieSecure: env.COOKIE_SECURE === 'true',
+    appSecret: env.APP_SECRET ?? `derived:${env.PLATFORM_API_KEY}`,
+    publicBaseUrl: (env.PUBLIC_BASE_URL ?? `http://localhost:${env.PORT}`).replace(/\/$/, ''),
+    smtpUrl: env.SMTP_URL || undefined,
+    mailFrom: env.MAIL_FROM,
+    appName: env.APP_NAME,
+    enableDevTools: env.ENABLE_DEV_TOOLS ? env.ENABLE_DEV_TOOLS === 'true' : env.DEFAULT_PROVIDER === 'mock',
     // Mock is on when explicitly enabled or when it's the default provider.
     enableMock: env.ENABLE_MOCK_PROVIDER || env.DEFAULT_PROVIDER === 'mock',
     airwallex:
@@ -40,6 +61,8 @@ const schema = z
             onBehalfOf: env.AIRWALLEX_ON_BEHALF_OF || undefined,
             webhookSecret: env.AIRWALLEX_WEBHOOK_SECRET ?? '',
             programPurpose: env.AIRWALLEX_PROGRAM_PURPOSE,
+            cardDetails: env.AIRWALLEX_CARD_DETAILS,
+            pciIframeOrigin: env.AIRWALLEX_PCI_IFRAME_ORIGIN,
             remoteAuthSecret: env.AIRWALLEX_REMOTE_AUTH_SECRET || undefined,
           }
         : undefined,

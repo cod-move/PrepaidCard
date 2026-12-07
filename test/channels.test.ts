@@ -1,0 +1,285 @@
+// Issuing channels managed from the admin console, card products bound to a channel, and
+// per-product fees (issue fee + FX fee) overriding the platform defaults.
+
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { beforeEach, describe, it } from 'node:test';
+import type { FastifyInstance } from 'fastify';
+import { buildServices, type Services } from '../src/app.ts';
+import { openDatabase, type Db } from '../src/db/database.ts';
+import { buildServer } from '../src/http/server.ts';
+import { MockAdapter } from '../src/providers/mock/adapter.ts';
+import { ProviderRegistry } from '../src/providers/registry.ts';
+
+let app: FastifyInstance;
+let services: Services;
+let db: Db;
+
+function boot(fresh = true) {
+  if (fresh) db = openDatabase(':memory:');
+  app = buildServer({
+    apiKey: 'k'.repeat(16),
+    logger: false,
+    webApp: { cookieSecure: false, devTools: true },
+    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
+  });
+}
+beforeEach(() => boot());
+
+function client() {
+  let cookie = '';
+  return async (method: 'GET' | 'POST', url: string, payload?: unknown) => {
+    const full = url.startsWith('/admin/') ? `/admin/api${url.slice(6)}` : `/app/api${url}`;
+    const res = await app.inject({
+      method, url: full,
+      headers: { ...(cookie ? { cookie } : {}), ...(method === 'POST' ? { 'content-type': 'application/json' } : {}) },
+      payload: method === 'POST' ? JSON.stringify(payload ?? {}) : undefined,
+    });
+    const set = res.headers['set-cookie'];
+    if (set) cookie = String(set).split(';')[0]!;
+    return res;
+  };
+}
+type Client = ReturnType<typeof client>;
+
+const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+
+async function user(): Promise<{ c: Client; email: string; id: string }> {
+  const c = client();
+  const email = `${randomUUID()}@example.com`;
+  const res = await c('POST', '/auth/register', { email, password: 'passw0rd!' });
+  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1];
+  await c('POST', '/auth/verify-email', { token });
+  return { c, email, id: res.json().user.id };
+}
+
+async function admin(): Promise<Client> {
+  const a = await user();
+  services.users.setRole(a.id, 'admin');
+  await a.c('POST', '/step-up/start');
+  const code = /([0-9]{6})/.exec(lastMail(a.email).bodyText!)![1];
+  await a.c('POST', '/step-up/verify', { code });
+  return a.c;
+}
+
+const ok = async (p: Promise<{ statusCode: number; body: string; json: () => any }>, status = 200) => {
+  const res = await p;
+  assert.equal(res.statusCode, status, res.body);
+  return res.json();
+};
+
+describe('channel management', () => {
+  it('lists env channels; creates, defaults, disables and deletes admin channels', async () => {
+    const a = await admin();
+    const list = await ok(a('GET', '/admin/channels'));
+    assert.deepEqual(list.items.map((c: any) => [c.name, c.source, c.isDefault, c.enabled]), [['mock', 'env', true, true]]);
+
+    assert.equal((await a('POST', '/admin/channels', { name: 'Bad Name', type: 'mock', displayName: 'x' })).statusCode, 400);
+    const b = await ok(a('POST', '/admin/channels', { name: 'mock-b', type: 'mock', displayName: '备用渠道' }), 201);
+    assert.deepEqual([b.source, b.enabled, b.isDefault, b.webhookUrl.endsWith('/webhooks/mock-b')], ['admin', true, false, true]);
+    assert.equal((await a('POST', '/admin/channels', { name: 'mock-b', type: 'mock', displayName: 'dup' })).json().error.code, 'channel_exists');
+    assert.ok(services.providers.has('mock-b'), 'registered live, no restart');
+    assert.equal((await ok(a('POST', '/admin/channels/mock-b/test'))).ok, true);
+
+    // The default channel cannot be disabled; switch first.
+    assert.equal((await a('POST', '/admin/channels/mock/disable', { reason: '维护' })).json().error.code, 'channel_is_default');
+    await ok(a('POST', '/admin/channels/mock-b/default'));
+    assert.equal(services.providers.defaultNameOf(), 'mock-b');
+    await ok(a('POST', '/admin/channels/mock/disable', { reason: '维护' }));
+    assert.equal(services.providers.issuable('mock'), false);
+    assert.equal((await a('POST', '/admin/channels/mock/default')).json().error.code, 'channel_unavailable');
+
+    // Env channels are read-only; unused admin channels can be deleted.
+    assert.equal((await a('POST', '/admin/channels/mock', { displayName: '主渠道', config: {} })).json().error.code, 'channel_env_readonly');
+    await ok(a('POST', '/admin/channels/mock', { displayName: '主渠道' }));
+    await ok(a('POST', '/admin/channels/mock/enable'));
+    await ok(a('POST', '/admin/channels/mock/default'));
+    await ok(a('POST', '/admin/channels/mock-b/delete'));
+    assert.equal(services.providers.has('mock-b'), false);
+    const after = await ok(a('GET', '/admin/channels'));
+    assert.deepEqual(after.items.map((c: any) => [c.name, c.displayName]), [['mock', '主渠道']]);
+  });
+
+  it('stores Airwallex credentials sealed, never returns them, and keeps them when left empty', async () => {
+    const a = await admin();
+    const base = { name: 'awx-hk', type: 'airwallex', displayName: 'Airwallex HK' };
+    const missing = await a('POST', '/admin/channels', { ...base, config: { clientId: 'cid' } });
+    assert.equal(missing.json().error.code, 'channel_config_invalid');
+    const ch = await ok(a('POST', '/admin/channels', { ...base, config: { clientId: 'cid', apiKey: 'sk_live_SECRET', webhookSecret: 'whsec_SECRET', environment: 'sandbox' } }), 201);
+    assert.equal(ch.type, 'airwallex');
+    assert.equal(ch.config.hasApiKey, true);
+    assert.equal(ch.config.hasRemoteAuthSecret, false);
+    assert.equal(ch.capabilities.secureIframe, true);
+    assert.ok(!JSON.stringify(ch).includes('SECRET'));
+    const row = db.prepare(`SELECT config_sealed FROM channels WHERE name = 'awx-hk'`).get() as { config_sealed: string };
+    assert.ok(!row.config_sealed.includes('SECRET'));
+
+    // Update without secrets keeps them; adding the remote-auth secret enables WALLET cards.
+    const up = await ok(a('POST', '/admin/channels/awx-hk', { displayName: 'Airwallex HK', config: { clientId: 'cid2', remoteAuthSecret: 'ra_SECRET' } }));
+    assert.deepEqual([up.config.clientId, up.config.hasApiKey, up.capabilities.walletCards], ['cid2', true, true]);
+    const audit = JSON.stringify((await ok(a('GET', '/admin/audit'))).items);
+    assert.ok(audit.includes('channel.update') && !audit.includes('SECRET'));
+  });
+
+  it('reloads admin channels, their state and the default after a restart', async () => {
+    const a = await admin();
+    await ok(a('POST', '/admin/channels', { name: 'mock-b', type: 'mock', displayName: 'B' }), 201);
+    await ok(a('POST', '/admin/channels/mock-b/default'));
+    await ok(a('POST', '/admin/channels/mock/disable', { reason: '维护中' }));
+    boot(false);
+    await app.ready();
+    assert.equal(services.providers.defaultNameOf(), 'mock-b');
+    assert.equal(services.providers.issuable('mock'), false);
+    assert.equal(services.providers.issuable('mock-b'), true);
+  });
+});
+
+describe('card products bound to a channel', () => {
+  it('issues on the product channel; disabled channels hide their products but keep existing cards working', async () => {
+    const a = await admin();
+    await ok(a('POST', '/admin/channels', { name: 'mock-b', type: 'mock', displayName: 'B' }), 201);
+    assert.equal((await a('POST', '/admin/products', { name: 'No channel' })).json().error.code, 'channel_required');
+    assert.equal((await a('POST', '/admin/products', { name: 'X', provider: 'nope' })).json().error.code, 'unknown_channel');
+    const pa = await ok(a('POST', '/admin/products', { name: 'A 卡', provider: 'mock', sortOrder: 1 }), 201);
+    const pb = await ok(a('POST', '/admin/products', { name: 'B 卡', provider: 'mock-b', sortOrder: 2 }), 201);
+    assert.equal(pb.channel, 'mock-b');
+
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const cb = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: pb.id }), 201);
+    assert.equal(services.cards.get(cb.id).provider, 'mock-b');
+    const ca = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000 }), 201);
+    assert.deepEqual([ca.productId, services.cards.get(ca.id).provider], [pa.id, 'mock'], 'default = first product on an issuable channel');
+    const holders = services.cardholders.listByUser(u.id).map((h) => h.provider).sort();
+    assert.deepEqual(holders, ['mock', 'mock-b'], 'one cardholder per channel');
+
+    await ok(a('POST', '/admin/channels/mock-b/disable', { reason: '暂停' }));
+    const pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual(pricing.products.map((p: any) => p.name), ['A 卡']);
+    assert.equal((await u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: pb.id })).json().error.code, 'product_unavailable');
+    assert.equal((await ok(u.c('POST', `/cards/${cb.id}/freeze`))).status, 'INACTIVE', 'existing cards still managed');
+    assert.equal((await a('POST', '/admin/channels/mock-b/delete')).json().error.code, 'channel_in_use');
+  });
+
+  it('per-product issue and FX fees override the platform defaults', async () => {
+    const a = await admin();
+    await ok(a('POST', '/admin/fee-rules', { kind: 'FX', rateBps: 200 }));
+    await ok(a('POST', '/admin/fee-rules', { kind: 'ISSUE', currency: 'USD', fixedAmount: 100 }));
+    const std = await ok(a('POST', '/admin/products', { name: '标准卡', provider: 'mock', sortOrder: 1 }), 201);
+    const pro = await ok(a('POST', '/admin/products', {
+      name: '跨境卡', provider: 'mock', sortOrder: 2, fees: { issueFee: { currency: 'USD', amount: 300 }, fxRateBps: 50 },
+    }), 201);
+    assert.deepEqual(pro.fees, { issueFee: { currency: 'USD', amount: 300 }, singleUseIssueFee: null, fxRateBps: 50 });
+    assert.deepEqual(std.fees, { issueFee: null, singleUseIssueFee: null, fxRateBps: null });
+
+    const u = await user();
+    const pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual(pricing.products.map((p: any) => [p.name, p.issueFee, p.fxBps]), [['标准卡', 100, 200], ['跨境卡', 300, 50]]);
+
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 100_000 });
+    const pay = async (cardId: string) =>
+      (await ok(u.c('POST', `/dev/cards/${cardId}/simulate`, { amount: 10_000, merchantName: 'Shop', mcc: '5411', merchantCurrency: 'EUR' }))).transaction.feeAmount;
+    const c1 = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 20_000, productId: std.id }), 201);
+    const c2 = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 20_000, productId: pro.id }), 201);
+    assert.deepEqual([c1.issueFee, c2.issueFee], [100, 300]);
+    assert.deepEqual([await pay(c1.id), await pay(c2.id)], [200, 50]);
+
+    // Clearing an override falls back to the default.
+    const cleared = await ok(a('POST', `/admin/products/${pro.id}`, { name: '跨境卡', fees: { fxRateBps: null } }));
+    assert.deepEqual(cleared.fees, { issueFee: { currency: 'USD', amount: 300 }, singleUseIssueFee: null, fxRateBps: null });
+    assert.equal(cleared.provider, 'mock', 'channel unchanged when omitted');
+    assert.equal((await a('POST', '/admin/fee-rules', { kind: 'DEPOSIT', productId: pro.id, rateBps: 10 })).statusCode, 400);
+  });
+});
+
+describe('single-use issue fee', () => {
+  it('uses the single-use rule when one matches, else the regular issue fee', async () => {
+    const a = await admin();
+    const p = await ok(a('POST', '/admin/products', { name: '标准卡', provider: 'mock', fees: { issueFee: { currency: 'USD', amount: 300 } } }), 201);
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 100_000 });
+    const issue = (singleUse: boolean) => ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: p.id, singleUse }), 201);
+    // No single-use rule: single-use cards pay the product's issue fee.
+    assert.equal((await issue(true)).issueFee, 300);
+    let pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual([pricing.products[0].issueFee, pricing.products[0].singleUseIssueFee], [300, 300]);
+
+    // Platform default for single-use cards applies when the product has no single-use fee of its own.
+    await ok(a('POST', '/admin/fee-rules', { kind: 'ISSUE_SINGLE_USE', currency: 'USD', fixedAmount: 50 }));
+    assert.equal((await issue(true)).issueFee, 50);
+    assert.equal((await issue(false)).issueFee, 300, 'regular cards are unaffected');
+
+    // The product's own single-use fee wins; null removes it.
+    const saved = await ok(a('POST', `/admin/products/${p.id}`, { name: '标准卡', fees: { singleUseIssueFee: { currency: 'USD', amount: 0 } } }));
+    assert.deepEqual(saved.fees, { issueFee: { currency: 'USD', amount: 300 }, singleUseIssueFee: { currency: 'USD', amount: 0 }, fxRateBps: null });
+    assert.equal((await issue(true)).issueFee, 0);
+    pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual([pricing.products[0].singleUseIssueFee, pricing.defaultSingleUseIssueFee], [0, 50]);
+    await ok(a('POST', `/admin/products/${p.id}`, { name: '标准卡', fees: { singleUseIssueFee: null } }));
+    assert.equal((await issue(true)).issueFee, 50);
+  });
+});
+
+describe('single-use cards and card amount ranges', () => {
+  it('channels can turn single-use cards off; products choose card types', async () => {
+    const a = await admin();
+    const mock = (await ok(a('GET', '/admin/channels'))).items[0];
+    assert.deepEqual([mock.singleUseSupported, mock.capabilities.singleUse], [true, true]);
+    const off = await ok(a('POST', '/admin/channels/mock', { singleUse: false }));
+    assert.deepEqual([off.singleUseSupported, off.capabilities.singleUse], [true, false]);
+
+    assert.equal((await a('POST', '/admin/products', { name: 'SU', provider: 'mock', cardTypes: 'SINGLE_USE' })).json().error.code, 'single_use_unavailable');
+    const all = await ok(a('POST', '/admin/products', { name: '通用卡', provider: 'mock', sortOrder: 1 }), 201);
+    assert.deepEqual([all.cardTypes, all.singleUseAvailable], ['ALL', false]);
+
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 100_000 });
+    let pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual([pricing.products[0].regular, pricing.products[0].singleUse], [true, false]);
+    assert.equal((await u.c('POST', '/cards', { currency: 'USD', amount: 1_000, singleUse: true })).json().error.code, 'single_use_unavailable');
+
+    await ok(a('POST', '/admin/channels/mock', { singleUse: true }));
+    const su = await ok(a('POST', '/admin/products', { name: '一次性卡', provider: 'mock', sortOrder: 2, cardTypes: 'SINGLE_USE' }), 201);
+    pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual(pricing.products.map((p: any) => [p.name, p.regular, p.singleUse]), [['通用卡', true, true], ['一次性卡', false, true]]);
+    assert.equal((await u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: su.id })).json().error.code, 'card_type_unavailable');
+    const card = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: su.id, singleUse: true }), 201);
+    assert.equal(card.controls.singleUse, true);
+
+    // The switch survives a restart.
+    boot(false);
+    assert.equal(services.providers.singleUse('mock'), true);
+    await ok(a('POST', '/admin/channels/mock', { singleUse: false }));
+    boot(false);
+    assert.equal(services.providers.singleUse('mock'), false);
+  });
+
+  it('enforces platform default and per-product amount ranges, separately for single-use cards', async () => {
+    const a = await admin();
+    await ok(a('POST', '/admin/settings/cards', { defaultMaxCards: 0, regular: { min: 500, max: 50_000 }, singleUse: { min: 100, max: 5_000 } }));
+    const std = await ok(a('POST', '/admin/products', { name: '标准卡', provider: 'mock', sortOrder: 1 }), 201);
+    const big = await ok(a('POST', '/admin/products', { name: '大额卡', provider: 'mock', sortOrder: 2, limits: { regular: { min: 10_000, max: 0 } } }), 201);
+    assert.deepEqual(big.ranges, { regular: { min: 10_000, max: 0 }, singleUse: { min: 100, max: 5_000 } });
+    assert.equal((await a('POST', '/admin/products', { name: 'bad', provider: 'mock', limits: { regular: { min: 500, max: 100 } } })).statusCode, 400);
+
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 1_000_000 });
+    const issue = (body: object) => u.c('POST', '/cards', { currency: 'USD', ...body });
+    assert.equal((await issue({ amount: 400, productId: std.id })).json().error.code, 'amount_below_min');
+    assert.equal((await issue({ amount: 60_000, productId: std.id })).json().error.code, 'amount_above_max');
+    assert.equal((await issue({ amount: 6_000, productId: std.id, singleUse: true })).json().error.code, 'amount_above_max', 'single-use range');
+    await ok(issue({ amount: 5_000, productId: std.id, singleUse: true }), 201);
+    const reg = await ok(issue({ amount: 40_000, productId: std.id }), 201);
+    assert.equal((await issue({ amount: 5_000, productId: big.id })).json().error.code, 'amount_below_min', 'product range wins');
+    await ok(issue({ amount: 200_000, productId: big.id }), 201);
+    // WALLET cards: the per-transaction limit counts when there is no lifetime cap.
+    assert.equal((await issue({ fundingMode: 'WALLET', perTransactionLimit: 100, productId: std.id })).json().error.code, 'amount_below_min');
+
+    // Top-ups cannot push a card past the max.
+    assert.equal((await u.c('POST', `/cards/${reg.id}/top-up`, { amount: 20_000 })).json().error.code, 'amount_above_max');
+    assert.equal((await ok(u.c('POST', `/cards/${reg.id}/top-up`, { amount: 10_000 }))).allocatedAmount, 50_000);
+
+    const pricing = await ok(u.c('GET', '/pricing?currency=USD'));
+    assert.deepEqual(pricing.defaults.ranges, { regular: { min: 500, max: 50_000 }, singleUse: { min: 100, max: 5_000 } });
+  });
+});

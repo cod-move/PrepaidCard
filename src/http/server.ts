@@ -1,14 +1,34 @@
 import { timingSafeEqual } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
 import type { Services } from '../app.ts';
 import { AppError } from '../errors.ts';
+import { MockAdapter } from '../providers/mock/adapter.ts';
 import { ProviderError, WebhookVerificationError } from '../providers/types.ts';
+import { registerAdminRoutes } from './adminRoutes.ts';
+import { registerAppRoutes, type WebAppOptions } from './appRoutes.ts';
 import { registerApiRoutes, registerRemoteAuthRoutes, registerWebhookRoutes } from './routes.ts';
+
+const PUBLIC_DIR = fileURLToPath(new URL('../../public/', import.meta.url));
+
+/** frameSources: hosts of issuers' secure card-details iframes (e.g. https://airwallex.com). */
+function securityHeaders(frameSources: readonly string[], frameAncestors = "'none'"): Record<string, string> {
+  const frame = frameSources.length ? `frame-src ${[...new Set(frameSources)].join(' ')}; ` : '';
+  return {
+    'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; ${frame}frame-ancestors ${frameAncestors}; base-uri 'none'; form-action 'self'`,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': frameAncestors === "'self'" ? 'SAMEORIGIN' : 'DENY',
+  };
+}
 
 export interface ServerOptions {
   apiKey: string;
   logger: boolean;
+  /** End-user web app. Omit to serve only the platform API. */
+  webApp?: WebAppOptions;
   /** Services are built after Fastify so they can share its logger. */
   services: (log: FastifyBaseLogger) => Services;
 }
@@ -16,7 +36,12 @@ export interface ServerOptions {
 export function buildServer(opts: ServerOptions): FastifyInstance {
   const app = Fastify({
     logger: opts.logger
-      ? { redact: { paths: ['req.headers["x-api-key"]', 'req.headers.authorization', 'req.headers["x-signature"]'], censor: '[redacted]' } }
+      ? {
+          redact: {
+            paths: ['req.headers["x-api-key"]', 'req.headers.authorization', 'req.headers["x-signature"]', 'req.headers.cookie', 'res.headers["set-cookie"]'],
+            censor: '[redacted]',
+          },
+        }
       : false,
     bodyLimit: 256 * 1024,
   });
@@ -24,7 +49,9 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
 
   app.setErrorHandler((err, req, reply) => {
     if (err instanceof ZodError) {
-      return reply.status(400).send({ error: { code: 'validation_error', message: 'Invalid request', issues: err.issues } });
+      const first = err.issues[0];
+      const message = first ? `${first.path.join('.') || 'request'}: ${first.message}` : 'Invalid request';
+      return reply.status(400).send({ error: { code: 'validation_error', message, issues: err.issues } });
     }
     if (err instanceof AppError) return reply.status(err.status).send({ error: { code: err.code, message: err.message } });
     if (err instanceof WebhookVerificationError) return reply.status(401).send({ error: { code: 'invalid_signature', message: err.message } });
@@ -67,6 +94,51 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     rawBody(ra);
     registerRemoteAuthRoutes(ra, services);
   }, { prefix: '/remote-auth' });
+  // Payment gateway callbacks (e.g. BEpusdt). Authenticated by the gateway's signature, not a session.
+  app.register(async (pay) => {
+    rawBody(pay);
+    pay.post('/:gateway/notify', async (req, reply) => {
+      const { gateway } = req.params as { gateway: string };
+      const ack = services.deposits.handleNotification(gateway, String(req.body ?? ''));
+      return reply.type('text/plain; charset=utf-8').send(ack);
+    });
+  }, { prefix: '/payments' });
+
+  if (opts.webApp) {
+    const web = opts.webApp;
+    // Channels can be added at runtime, so the iframe allow-list is recomputed when it changes.
+    let cached: { key: string; headers: Record<string, string> } | undefined;
+    const headersNow = () => {
+      const frameSources = services.providers.all().flatMap((p) => p.frameOrigins ?? []);
+      const key = frameSources.join(' ');
+      if (cached?.key !== key) cached = { key, headers: securityHeaders(frameSources) };
+      return cached.headers;
+    };
+    // The mock secure-iframe page must be frameable by our own app (dev only).
+    const mockFrameHeaders = securityHeaders([], "'self'");
+    app.addHook('onRequest', async (req, reply) => {
+      if (!web.devTools && req.url.startsWith('/dev/')) return reply.status(404).send({ error: { code: 'not_found', message: 'Not found' } });
+    });
+    app.addHook('onSend', async (req, reply, payload) => {
+      const h = req.url.startsWith('/dev/mock-pci') ? mockFrameHeaders : headersNow();
+      for (const [k, v] of Object.entries(h)) if (!reply.hasHeader(k)) reply.header(k, v);
+      return payload;
+    });
+    if (web.devTools) {
+      // Backend of the mock issuer's "secure iframe": token-authenticated like the real thing, no session.
+      app.post('/dev/mock-pci/details', async (req, reply) => {
+        const { token, card } = (req.body ?? {}) as { token?: unknown; card?: unknown };
+        const mock = services.providers.all().find((p): p is MockAdapter => p instanceof MockAdapter);
+        const details = mock && typeof token === 'string' && typeof card === 'string' ? mock.redeemFrameToken(token, card) : undefined;
+        reply.header('Cache-Control', 'no-store');
+        if (!details) return reply.status(401).send({ error: { code: 'cannot_retrieve_details', message: 'Token invalid or expired' } });
+        return details;
+      });
+    }
+    app.register(async (scope) => registerAppRoutes(scope, services, web), { prefix: '/app/api' });
+    app.register(async (scope) => registerAdminRoutes(scope, services), { prefix: '/admin/api' });
+    app.register(fastifyStatic, { root: PUBLIC_DIR, prefix: '/', index: ['index.html'], cacheControl: false });
+  }
 
   return app;
 }

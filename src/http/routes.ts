@@ -6,10 +6,10 @@ import { WebhookVerificationError } from '../providers/types.ts';
 
 // ---------- schemas ----------
 
-const country = z.string().length(2).toUpperCase();
-const currency = z.string().length(3).toUpperCase();
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
-const minor = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const country = z.string().length(2).toUpperCase();
+export const currency = z.string().length(3).toUpperCase();
+export const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
+export const minor = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 // Airwallex only accepts English characters in names.
 const latinName = z.string().min(1).max(100).regex(/^[A-Za-z][A-Za-z .'-]*$/, 'English letters only');
 
@@ -31,10 +31,8 @@ const deposit = z.object({
   reference: z.string().min(1).max(200),
 });
 
-const createCardholder = z.object({
-  provider: z.string().optional(),
-  type: z.enum(['INDIVIDUAL', 'DELEGATE']).default('INDIVIDUAL'),
-  email: z.email(),
+/** Real-name identity (INDIVIDUAL cardholder, or upgrading a DELEGATE one). */
+export const cardholderIdentity = z.object({
   mobileNumber: z.string().optional(),
   name: z.object({ firstName: latinName, middleName: latinName.optional(), lastName: latinName, title: z.string().optional() }),
   dateOfBirth: date,
@@ -55,6 +53,16 @@ const createCardholder = z.object({
     .optional(),
   screeningConsent: z.literal(true, { error: 'The cardholder must consent to identity screening' }),
 });
+
+const base = { provider: z.string().optional(), email: z.email() };
+export const createCardholder = z.preprocess(
+  // Back-compat: requests without a type are INDIVIDUAL, as before.
+  (v) => (v && typeof v === 'object' && !('type' in v) ? { ...v, type: 'INDIVIDUAL' } : v),
+  z.discriminatedUnion('type', [
+    z.object({ ...base, type: z.literal('DELEGATE'), mobileNumber: z.string().optional() }),
+    cardholderIdentity.extend({ ...base, type: z.literal('INDIVIDUAL') }),
+  ]),
+);
 
 const issueCard = z.object({
   cardholderId: z.uuid(),
@@ -135,7 +143,8 @@ export function registerApiRoutes(app: FastifyInstance, s: Services): void {
 
   app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(idParam.parse(req.params).id));
   app.get('/cards/:id/sensitive', async (req, reply) => {
-    const details = await s.cards.sensitiveDetails(idParam.parse(req.params).id);
+    const lang = z.object({ lang: z.string().max(10).optional() }).parse(req.query).lang;
+    const details = await s.cards.detailsDisplay(idParam.parse(req.params).id, { lang });
     // PCI: never cache; this response must not be logged by any proxy either.
     reply.header('Cache-Control', 'no-store').header('Pragma', 'no-cache');
     return details;

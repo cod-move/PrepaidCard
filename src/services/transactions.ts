@@ -16,6 +16,7 @@ import { AppError, notFound } from '../errors.ts';
 import type { AuthorizationDecision, AuthorizationRequest } from '../providers/types.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
 import type { Card, CardService } from './cards.ts';
+import { bpsFee, type FeeService } from './fees.ts';
 import type { WalletService } from './wallet.ts';
 
 export type TransactionStatus = 'PENDING' | 'CLEARED' | 'REVERSED' | 'EXPIRED' | 'DECLINED' | 'REFUNDED';
@@ -33,8 +34,15 @@ export interface CardTransaction {
   capturedAmount: number;
   refundedAmount: number;
   merchant: Merchant;
+  /** Set when the merchant charged in another currency than the card's. */
+  merchantCurrency: string | null;
+  /** FX fee rate locked when the payment was first seen. */
+  fxFeeBps: number | null;
+  /** Platform fees booked on this payment (FX). */
+  feeAmount: number;
   needsReview: boolean;
   reviewNote: string | null;
+  resolvedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -56,6 +64,10 @@ interface TxRow {
   merchant_country: string | null;
   needs_review: number;
   review_note: string | null;
+  merchant_currency: string | null;
+  fx_fee_bps: number | null;
+  fee_amount: number;
+  resolved_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -80,8 +92,12 @@ const toTx = (r: TxRow): CardTransaction => ({
   capturedAmount: Number(r.captured_amount),
   refundedAmount: Number(r.refunded_amount),
   merchant: { name: r.merchant_name ?? undefined, categoryCode: r.merchant_mcc ?? undefined, country: r.merchant_country ?? undefined },
+  merchantCurrency: r.merchant_currency,
+  fxFeeBps: r.fx_fee_bps === null ? null : Number(r.fx_fee_bps),
+  feeAmount: Number(r.fee_amount ?? 0),
   needsReview: Boolean(r.needs_review),
   reviewNote: r.review_note,
+  resolvedAt: r.resolved_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -96,6 +112,7 @@ export interface ApplyResult {
 
 export interface TransactionServiceOptions {
   logger?: { warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
+  fees?: FeeService;
 }
 
 export class TransactionService {
@@ -104,6 +121,7 @@ export class TransactionService {
   private readonly cards: CardService;
   private readonly wallet: WalletService;
   private readonly log: NonNullable<TransactionServiceOptions['logger']>;
+  private readonly fees: FeeService | undefined;
 
   constructor(db: Db, providers: ProviderRegistry, cards: CardService, wallet: WalletService, opts: TransactionServiceOptions = {}) {
     this.db = db;
@@ -111,6 +129,37 @@ export class TransactionService {
     this.cards = cards;
     this.wallet = wallet;
     this.log = opts.logger ?? { warn: () => {}, error: () => {} };
+    this.fees = opts.fees;
+  }
+
+  private fxBps(card: Card, merchantCurrency: string | undefined): number | null {
+    return this.fees?.fxRateBps(card.userId, card.productId, card.currency, merchantCurrency) ?? null;
+  }
+
+  /** Admin listing. */
+  list(filter: { review?: boolean; userId?: string; limit?: number; offset?: number } = {}): { items: Array<CardTransaction & { userEmail: string }>; total: number } {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.review) where.push('t.needs_review = 1');
+    if (filter.userId) { where.push('t.user_id = ?'); args.push(filter.userId); }
+    const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM card_transactions t ${w}`).get(...args) as { n: number }).n);
+    const rows = this.db
+      .prepare(`SELECT t.*, u.email AS user_email FROM card_transactions t JOIN users u ON u.id = t.user_id ${w} ORDER BY t.updated_at DESC LIMIT ? OFFSET ?`)
+      .all(...args, filter.limit ?? 50, filter.offset ?? 0) as unknown as Array<TxRow & { user_email: string }>;
+    return { items: rows.map((r) => ({ ...toTx(r), userEmail: r.user_email })), total };
+  }
+
+  /** Admin closes a review item. */
+  resolveReview(id: string, adminId: string, note: string): CardTransaction {
+    this.get(id);
+    this.db
+      .prepare(
+        `UPDATE card_transactions SET needs_review = 0, resolved_at = ?, resolved_by = ?,
+         review_note = COALESCE(review_note || '; ', '') || ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(nowIso(), adminId, `resolved: ${note}`, nowIso(), id);
+    return this.get(id);
   }
 
   // ======================= queries =======================
@@ -166,7 +215,13 @@ export class TransactionService {
       const rule = this.checkControls(card, req, amount);
       if (rule) return decide(false, rule, { amount, currency: card.currency });
 
-      const txId = this.upsertTransaction(card, provider, req.providerTransactionId ?? req.requestId, req.merchant);
+      const fxBpsNow = this.fxBps(card, req.transactionCurrency);
+      const txId = this.upsertTransaction(card, provider, req.providerTransactionId ?? req.requestId, req.merchant, {
+        merchantCurrency: req.transactionCurrency,
+        fxBps: fxBpsNow,
+      });
+      // FX fee is held together with the amount so clearing never overdraws the wallet.
+      const toHold = amount + bpsFee(amount, this.get(txId).fxFeeBps);
 
       let held = 0;
       if (card.fundingMode === 'WALLET' && amount > 0) {
@@ -175,12 +230,12 @@ export class TransactionService {
             userId: card.userId,
             currency: card.currency,
             type: 'AUTH_HOLD',
-            availableDelta: -amount,
-            heldDelta: amount,
+            availableDelta: -toHold,
+            heldDelta: toHold,
             cardId: card.id,
             reference: `${provider}:auth:${req.requestId}`,
           });
-          held = amount;
+          held = toHold;
         } catch (err) {
           if (err instanceof AppError && err.code === 'insufficient_funds') {
             this.setStatusIfIdle(txId, 'DECLINED');
@@ -236,7 +291,12 @@ export class TransactionService {
         return { applied: false };
       }
 
-      const txId = this.upsertTransaction(card, provider, ev.providerTransactionId, ev.merchant);
+      const txId = this.upsertTransaction(card, provider, ev.providerTransactionId, ev.merchant, {
+        merchantCurrency: ev.transactionCurrency,
+        fxBps: this.fxBps(card, ev.transactionCurrency),
+      });
+      const bps = this.get(txId).fxFeeBps;
+      const withFx = (a: number) => a + bpsFee(a, bps);
       this.db
         .prepare(
           `INSERT INTO transaction_events (provider, provider_event_id, card_transaction_id, type, subtype, result, category, amount, currency, failure_reason, occurred_at, created_at)
@@ -271,7 +331,7 @@ export class TransactionService {
           if (decision?.approved) break; // hold already placed by authorize()
           // Approved without (or against) our decision: upstream default action, timeout, or no remote auth.
           if (wallet && ev.amount > 0) {
-            this.hold(card, txId, ev.amount, ref('forced_hold'), true);
+            this.hold(card, txId, withFx(ev.amount), ref('forced_hold'), true);
             if (decision) this.flag(txId, `network approved ${ev.providerEventId} that we declined (${decision.reason})`);
           }
           this.db.prepare('UPDATE card_transactions SET authorized_amount = authorized_amount + ? WHERE id = ?').run(ev.amount, txId);
@@ -281,7 +341,7 @@ export class TransactionService {
           break;
         case 'REVERSAL':
         case 'PARTIAL_REVERSAL': {
-          if (wallet) this.release(card, txId, ev.amount, ref('release'));
+          if (wallet) this.release(card, txId, withFx(ev.amount), ref('release'));
           this.setStatusIfIdle(txId, 'REVERSED');
           break;
         }
@@ -296,6 +356,7 @@ export class TransactionService {
             this.credit(card, txId, ev.amount, ref('refund'), wallet);
           } else {
             this.capture(card, txId, ev.amount, ref('capture'), wallet);
+            this.chargeFee(card, txId, bpsFee(ev.amount, bps), ref('fx_fee'), wallet);
           }
           break;
         }
@@ -374,6 +435,20 @@ export class TransactionService {
       .run(amount, nowIso(), txId);
   }
 
+  /** Platform fee on a payment: consumes the remaining hold first (WALLET), then available. */
+  private chargeFee(card: Card, txId: string, fee: number, reference: string, wallet: boolean): void {
+    if (fee <= 0) return;
+    const fromHold = wallet ? Math.min(fee, this.get(txId).heldAmount) : 0;
+    this.wallet.apply({
+      userId: card.userId, currency: card.currency, type: 'FEE', note: 'fx',
+      availableDelta: -(fee - fromHold), heldDelta: -fromHold, cardId: card.id, reference, allowOverdraft: true,
+    });
+    this.db
+      .prepare('UPDATE card_transactions SET held_amount = held_amount - ?, fee_amount = fee_amount + ?, updated_at = ? WHERE id = ?')
+      .run(fromHold, fee, nowIso(), txId);
+    if (this.wallet.balance(card.userId, card.currency).available < 0) this.flag(txId, 'wallet in overdraft after FX fee');
+  }
+
   private credit(card: Card, txId: string, amount: number, reference: string, wallet: boolean): void {
     if (wallet && amount > 0) {
       this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'REFUND', availableDelta: amount, cardId: card.id, reference });
@@ -385,7 +460,14 @@ export class TransactionService {
     if (tx.capturedAmount === 0 || tx.refundedAmount >= tx.capturedAmount) this.setStatus(txId, 'REFUNDED');
   }
 
-  private upsertTransaction(card: Card, provider: string, providerTransactionId: string, merchant?: Merchant): string {
+  private upsertTransaction(
+    card: Card,
+    provider: string,
+    providerTransactionId: string,
+    merchant?: Merchant,
+    fx: { merchantCurrency?: string; fxBps: number | null } = { fxBps: null },
+  ): string {
+    const mc = fx.merchantCurrency && fx.merchantCurrency !== card.currency ? fx.merchantCurrency : null;
     const existing = this.db
       .prepare('SELECT id FROM card_transactions WHERE provider = ? AND provider_transaction_id = ?')
       .get(provider, providerTransactionId) as { id: string } | undefined;
@@ -399,16 +481,22 @@ export class TransactionService {
           )
           .run(merchant.name ?? null, merchant.categoryCode ?? null, merchant.country ?? null, now, existing.id);
       }
+      if (mc) {
+        this.db
+          .prepare('UPDATE card_transactions SET merchant_currency = COALESCE(merchant_currency, ?), fx_fee_bps = COALESCE(fx_fee_bps, ?) WHERE id = ?')
+          .run(mc, fx.fxBps, existing.id);
+      }
       return existing.id;
     }
     const id = randomUUID();
     this.db
       .prepare(
         `INSERT INTO card_transactions (id, card_id, user_id, provider, provider_transaction_id, currency, status,
-                                        merchant_name, merchant_mcc, merchant_country, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
+                                        merchant_name, merchant_mcc, merchant_country, merchant_currency, fx_fee_bps, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, card.id, card.userId, provider, providerTransactionId, card.currency, merchant?.name ?? null, merchant?.categoryCode ?? null, merchant?.country ?? null, now, now);
+      .run(id, card.id, card.userId, provider, providerTransactionId, card.currency, merchant?.name ?? null, merchant?.categoryCode ?? null,
+        merchant?.country ?? null, mc, mc ? fx.fxBps : null, now, now);
     return id;
   }
 

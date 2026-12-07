@@ -10,8 +10,9 @@ import { TERMINAL_CARD_STATUSES, type CardControls, type CardFormFactor, type Ca
 import { nowIso, transaction, type Db } from '../db/database.ts';
 import { AppError, badRequest, conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import { ProviderError, type ProviderCard, type SensitiveCardDetails } from '../providers/types.ts';
+import { ProviderError, type CardDetailsDisplay, type ProviderCard } from '../providers/types.ts';
 import type { CardholderService } from './cardholders.ts';
+import { productAllows, type AmountRange, type CardKind, type CardProduct, type FeeService } from './fees.ts';
 import type { WalletService } from './wallet.ts';
 
 export interface Card {
@@ -32,6 +33,9 @@ export interface Card {
   nickname: string | null;
   failureReason: string | null;
   settledAt: string | null;
+  productId: string | null;
+  /** Platform issuing fee charged from the wallet (minor units, card currency). */
+  issueFee: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -54,6 +58,8 @@ interface Row {
   nickname: string | null;
   failure_reason: string | null;
   settled_at: string | null;
+  product_id: string | null;
+  issue_fee: number;
   created_at: string;
   updated_at: string;
 }
@@ -75,6 +81,8 @@ const toCard = (r: Row): Card => ({
   nickname: r.nickname,
   failureReason: r.failure_reason,
   settledAt: r.settled_at,
+  productId: r.product_id,
+  issueFee: Number(r.issue_fee ?? 0),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -100,11 +108,23 @@ export interface IssueCardRequest {
   autoCloseDate?: string;
   /** Operator/user name recorded upstream as the requester. */
   createdBy: string;
+  /** Card product (BIN). Defaults to the first enabled product, if any are configured. */
+  productId?: string;
 }
 
 export interface CardServiceOptions {
   logger?: { warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
+  fees?: FeeService;
+  /** Max live cards of a kind for a user (0 = unlimited). Checked atomically with the insert. */
+  maxCards?: (userId: string, kind: CardKind) => number;
+  /** Platform-wide card amount ranges; a product's own range wins. */
+  defaultAmountRanges?: () => Record<CardKind, AmountRange>;
 }
+
+const NO_RANGE: AmountRange = { min: 0, max: 0 };
+const fmt = (minor: number, currency: string) => `${(minor / 100).toFixed(2)} ${currency}`;
+
+const TERMINAL_SQL = [...TERMINAL_CARD_STATUSES].map((st) => `'${st}'`).join(', ');
 
 export class CardService {
   private readonly db: Db;
@@ -112,6 +132,9 @@ export class CardService {
   private readonly cardholders: CardholderService;
   private readonly wallet: WalletService;
   private readonly log: NonNullable<CardServiceOptions['logger']>;
+  private readonly fees: FeeService | undefined;
+  private readonly maxCards: (userId: string, kind: CardKind) => number;
+  private readonly defaultAmountRanges: () => Record<CardKind, AmountRange>;
 
   constructor(db: Db, providers: ProviderRegistry, cardholders: CardholderService, wallet: WalletService, opts: CardServiceOptions = {}) {
     this.db = db;
@@ -119,6 +142,45 @@ export class CardService {
     this.cardholders = cardholders;
     this.wallet = wallet;
     this.log = opts.logger ?? { warn: () => {}, error: () => {} };
+    this.fees = opts.fees;
+    this.maxCards = opts.maxCards ?? (() => 0);
+    this.defaultAmountRanges = opts.defaultAmountRanges ?? (() => ({ regular: NO_RANGE, singleUse: NO_RANGE }));
+  }
+
+  /**
+   * Product to issue: the requested one (must be enabled), or else the first enabled product on
+   * `channel` (any issuable channel when omitted). null when no products are configured.
+   */
+  resolveProduct(productId: string | undefined, channel?: string): CardProduct | null {
+    if (!this.fees) return null;
+    if (productId) {
+      const p = this.fees.getProduct(productId);
+      if (!p.enabled || !this.providers.issuable(this.channelOf(p))) throw badRequest('product_unavailable', '该卡产品暂不可用');
+      return p;
+    }
+    return this.fees.listProducts({ enabledOnly: true }).find((p) => (channel ? this.channelOf(p) === channel : this.providers.issuable(this.channelOf(p)))) ?? null;
+  }
+
+  /** Amount range for a kind of card: the product's own, else the platform default. */
+  amountRange(product: CardProduct | null, kind: CardKind): AmountRange {
+    return product?.limits[kind] ?? this.defaultAmountRanges()[kind];
+  }
+
+  /** Channel a product issues on (products without one use the default channel). */
+  channelOf(product: CardProduct | null): string {
+    return product?.provider ?? this.providers.defaultNameOf();
+  }
+
+  /** Cards of a kind that count against the per-user limit (everything not in a terminal state). */
+  liveCount(userId: string, kind: CardKind): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND single_use = ? AND status NOT IN (${TERMINAL_SQL})`)
+      .get(userId, kind === 'singleUse' ? 1 : 0) as { n: number }).n);
+  }
+
+  /** Per-kind card limits (max 0 = unlimited) and how many live cards count against them. */
+  cardQuota(userId: string): Record<CardKind, { max: number; used: number }> {
+    const q = (kind: CardKind) => ({ max: this.maxCards(userId, kind), used: this.liveCount(userId, kind) });
+    return { regular: q('regular'), singleUse: q('singleUse') };
   }
 
   // ---------------- queries ----------------
@@ -132,6 +194,29 @@ export class CardService {
   findByProviderId(provider: string, providerCardId: string): Card | undefined {
     const row = this.db.prepare('SELECT * FROM cards WHERE provider = ? AND provider_card_id = ?').get(provider, providerCardId) as Row | undefined;
     return row ? toCard(row) : undefined;
+  }
+
+  /** Admin listing with optional filters. */
+  list(filter: { status?: string; userId?: string; q?: string; limit?: number; offset?: number } = {}): { items: Array<Card & { userEmail: string }>; total: number } {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.status) { where.push('c.status = ?'); args.push(filter.status); }
+    if (filter.userId) { where.push('c.user_id = ?'); args.push(filter.userId); }
+    if (filter.q) {
+      where.push('(u.email LIKE ? OR c.nickname LIKE ? OR c.masked_pan LIKE ? OR c.id = ?)');
+      args.push(`%${filter.q}%`, `%${filter.q}%`, `%${filter.q}%`, filter.q);
+    }
+    const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards c JOIN users u ON u.id = c.user_id ${w}`).get(...args) as { n: number }).n);
+    const rows = this.db
+      .prepare(`SELECT c.*, u.email AS user_email FROM cards c JOIN users u ON u.id = c.user_id ${w} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`)
+      .all(...args, filter.limit ?? 50, filter.offset ?? 0) as unknown as Array<Row & { user_email: string }>;
+    return { items: rows.map((r) => ({ ...toCard(r), userEmail: r.user_email })), total };
+  }
+
+  countByStatus(): Record<string, number> {
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM cards GROUP BY status').all() as Array<{ status: string; n: number }>;
+    return Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
   }
 
   listByUser(userId: string): Card[] {
@@ -166,12 +251,33 @@ export class CardService {
     const holder = this.cardholders.get(req.cardholderId);
     if (holder.userId !== userId) throw notFound('Cardholder');
     if (holder.status !== 'READY') throw conflict('cardholder_not_ready', `Cardholder status is ${holder.status}, must be READY`);
+    if (!this.providers.issuable(holder.provider)) throw conflict('channel_disabled', '该发卡渠道已暂停开卡');
     if (fundingMode === 'WALLET' && !this.providers.get(holder.provider).remoteAuth) {
       throw badRequest('funding_mode_unsupported', `Provider ${holder.provider} has no remote authorization configured; WALLET cards are unavailable`);
     }
 
     const currency = req.currency.toUpperCase();
     const allocated = fundingMode === 'PREFUNDED' ? req.amount! : 0;
+    // A product belongs to one channel; the card is issued there, so the cardholder must be on it too.
+    const product = req.productId ? this.resolveProduct(req.productId) : this.resolveProduct(undefined, holder.provider);
+    if (product && this.channelOf(product) !== holder.provider) {
+      throw badRequest('product_channel_mismatch', `Card product ${product.name} is issued on channel ${this.channelOf(product)}, cardholder is on ${holder.provider}`);
+    }
+    // Card type: the channel must issue single-use cards, and the product must offer this kind.
+    const kind: CardKind = req.singleUse ? 'singleUse' : 'regular';
+    if (req.singleUse && !this.providers.singleUse(holder.provider)) throw badRequest('single_use_unavailable', '该渠道不支持一次性卡');
+    if (!productAllows(product, kind)) {
+      throw badRequest('card_type_unavailable', req.singleUse ? '该卡产品不支持一次性卡' : '该卡产品只能开一次性卡');
+    }
+    // PREFUNDED: the amount loaded. WALLET: the lifetime cap if set, else the per-transaction limit.
+    const cardAmount = fundingMode === 'PREFUNDED' ? req.amount! : (req.amount ?? req.perTransactionLimit!);
+    const range = this.amountRange(product, kind);
+    const label = req.singleUse ? '一次性卡' : '普通卡';
+    if (cardAmount < range.min) throw badRequest('amount_below_min', `${label}额度不能低于 ${fmt(range.min, req.currency.toUpperCase())}`);
+    if (range.max > 0 && cardAmount > range.max) throw badRequest('amount_above_max', `${label}额度不能超过 ${fmt(range.max, req.currency.toUpperCase())}`);
+
+    const productId = product?.id ?? null;
+    const issueFee = this.fees?.issueFee(userId, productId, currency, kind === 'singleUse') ?? 0;
     const controls: CardControls = {
       currency,
       limits: [
@@ -186,13 +292,20 @@ export class CardService {
     const id = randomUUID();
     const now = nowIso();
     transaction(this.db, () => {
+      const max = this.maxCards(userId, kind);
+      if (max > 0 && this.liveCount(userId, kind) >= max) {
+        throw new AppError(409, 'card_limit_reached', `每个账户最多持有 ${max} 张${label}（已注销的不计）`);
+      }
       this.db
         .prepare(
           `INSERT INTO cards (id, user_id, cardholder_id, provider, idempotency_key, status, form_factor, funding_mode, currency,
-                              allocated_amount, controls_json, nickname, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'CREATING', 'VIRTUAL', ?, ?, ?, ?, ?, ?, ?)`,
+                              allocated_amount, controls_json, nickname, product_id, issue_fee, single_use, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'CREATING', 'VIRTUAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, userId, holder.id, holder.provider, req.idempotencyKey, fundingMode, currency, allocated, JSON.stringify(controls), req.nickname ?? null, now, now);
+        .run(id, userId, holder.id, holder.provider, req.idempotencyKey, fundingMode, currency, allocated, JSON.stringify(controls), req.nickname ?? null, productId, issueFee, req.singleUse ? 1 : 0, now, now);
+      if (issueFee > 0) {
+        this.wallet.apply({ userId, currency, type: 'FEE', availableDelta: -issueFee, cardId: id, reference: `fee:issue:${id}`, note: 'issue' });
+      }
       if (allocated > 0) {
         this.wallet.apply({ userId, currency, type: 'CARD_RESERVE', availableDelta: -allocated, reservedDelta: allocated, cardId: id });
       }
@@ -216,6 +329,7 @@ export class CardService {
         metadata: { platform_card_id: card.id.slice(0, 36), user_id: card.userId.slice(0, 36) },
         createdBy: req.createdBy,
         autoCloseDate: req.autoCloseDate,
+        bin: card.productId && this.fees ? (this.fees.getProduct(card.productId).bin ?? undefined) : undefined,
       });
     } catch (err) {
       if (err instanceof ProviderError && !err.retryable) {
@@ -245,6 +359,15 @@ export class CardService {
 
   private async markFailed(card: Card, reason: string): Promise<void> {
     this.db.prepare(`UPDATE cards SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ?`).run(reason.slice(0, 500), nowIso(), card.id);
+    if (card.issueFee > 0) {
+      transaction(this.db, () => {
+        if (this.wallet.hasReference(`fee:issue-refund:${card.id}`)) return;
+        this.wallet.apply({
+          userId: card.userId, currency: card.currency, type: 'FEE_REFUND', availableDelta: card.issueFee,
+          cardId: card.id, reference: `fee:issue-refund:${card.id}`, note: 'issue',
+        });
+      });
+    }
     await this.settle(this.get(card.id));
   }
 
@@ -283,6 +406,10 @@ export class CardService {
     if (card.controls.singleUse) throw conflict('single_use_card', 'Single-use cards cannot be topped up');
 
     const newTotal = card.allocatedAmount + amount;
+    const { max } = this.amountRange(card.productId && this.fees ? this.fees.getProduct(card.productId) : null, 'regular');
+    if (max > 0 && newTotal > max) {
+      throw badRequest('amount_above_max', `卡内额度最多 ${fmt(max, card.currency)}，本次最多还能充值 ${fmt(Math.max(0, max - card.allocatedAmount), card.currency)}`);
+    }
     const newControls: CardControls = {
       ...card.controls,
       limits: card.controls.limits.map((l) => (l.interval === 'ALL_TIME' ? { ...l, amount: newTotal } : l)),
@@ -320,10 +447,15 @@ export class CardService {
     }
   }
 
-  /** Full PAN/CVV. Never persisted or logged by the platform; callers must not cache it. */
-  async sensitiveDetails(id: string): Promise<SensitiveCardDetails> {
+  /**
+   * Full card details for display. Prefers the channel's hosted secure iframe (card data never reaches
+   * this platform); falls back to raw PAN/CVV, which is never persisted or logged and must not be cached.
+   */
+  async detailsDisplay(id: string, opts: { lang?: string } = {}): Promise<CardDetailsDisplay> {
     const card = this.requireLive(id);
-    return this.providers.get(card.provider).getSensitiveDetails(card.providerCardId!);
+    const provider = this.providers.get(card.provider);
+    if (provider.createCardDetailsFrame) return { mode: 'iframe', ...(await provider.createCardDetailsFrame(card.providerCardId!, opts)) };
+    return { mode: 'direct', ...(await provider.getSensitiveDetails(card.providerCardId!)) };
   }
 
   async remainingLimits(id: string) {
@@ -338,6 +470,14 @@ export class CardService {
     if (!row) return false;
     await this.applyUpstream(toCard(row), { providerId: providerCardId, status, rawStatus: status });
     return true;
+  }
+
+  /** Upstream renewed the card (same id). Only the masked number can change on our side. */
+  applyReissue(provider: string, providerCardId: string, maskedPan?: string): boolean {
+    const res = this.db
+      .prepare('UPDATE cards SET masked_pan = COALESCE(?, masked_pan), updated_at = ? WHERE provider = ? AND provider_card_id = ?')
+      .run(maskedPan ?? null, nowIso(), provider, providerCardId);
+    return Number(res.changes) > 0;
   }
 
   // ---------------- internals ----------------

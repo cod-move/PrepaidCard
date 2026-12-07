@@ -103,6 +103,11 @@ function identification(d: IdentityDocument) {
 }
 
 export function toCreateCardholderBody(input: CreateCardholderInput) {
+  // DELEGATE cardholders (non-personalized cards only) take just email + optional mobile (used for 3DS);
+  // the individual block is for INDIVIDUAL cardholders. See /docs/issuing/get-started/create-cardholders.
+  if (input.type === 'DELEGATE') {
+    return { type: input.type, email: input.email, mobile_number: input.mobileNumber };
+  }
   return {
     type: input.type,
     email: input.email,
@@ -132,6 +137,9 @@ export function toUpdateCardholderBody(input: UpdateCardholderInput) {
   if (input.identification) individual.identification = identification(input.identification);
   if (input.screeningConsent !== undefined) individual.express_consent_obtained = input.screeningConsent ? 'yes' : 'no';
   return {
+    // DELEGATE → INDIVIDUAL upgrade: send type with the complete individual block; Airwallex keeps the
+    // cardholder DELEGATE until the identity check passes (docs: create-cardholders, "upgrade").
+    type: input.type,
     mobile_number: input.mobileNumber,
     postal_address: input.postalAddress ? address(input.postalAddress) : undefined,
     individual: Object.keys(individual).length ? individual : undefined,
@@ -160,7 +168,7 @@ export function toCreateCardBody(input: CreateCardInput, programPurpose: AwxProg
     created_by: input.createdBy,
     form_factor: input.formFactor,
     is_personalized: input.personalized,
-    program: { purpose: programPurpose },
+    program: input.bin ? { purpose: programPurpose, bin: input.bin } : { purpose: programPurpose },
     authorization_controls: toAuthorizationControls(input.controls),
     nick_name: input.nickname,
     metadata: input.metadata ? sanitizeMetadata(input.metadata) : undefined,
@@ -190,7 +198,8 @@ export function sanitizeMetadata(md: Record<string, string>): Record<string, str
 // ---------- responses ----------
 
 export function fromCardholder(c: AwxCardholder): ProviderCardholder {
-  return { providerId: c.cardholder_id, status: mapCardholderStatus(c.status), rawStatus: c.status };
+  const type = c.type === 'INDIVIDUAL' || c.type === 'DELEGATE' ? c.type : undefined;
+  return { providerId: c.cardholder_id, status: mapCardholderStatus(c.status), rawStatus: c.status, ...(type ? { type } : {}) };
 }
 
 export function fromCard(c: AwxCard): ProviderCard {

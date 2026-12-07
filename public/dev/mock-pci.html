@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Mock secure card details</title>
+  <link rel="stylesheet" href="/dev/mock-pci.css">
+</head>
+<body>
+  <!-- Local stand-in for an issuer-hosted secure iframe (e.g. Airwallex /issuing/pci/v2/{card}/details). Dev only. -->
+  <div class="details" id="details" hidden>
+    <div class="row"><div><div class="label">卡号</div><div class="value" id="pan"></div></div><button type="button" data-copy="pan">复制</button></div>
+    <div class="row"><div><div class="label">有效期</div><div class="value" id="exp"></div></div><button type="button" data-copy="exp">复制</button></div>
+    <div class="row"><div><div class="label">CVV</div><div class="value" id="cvv"></div></div><button type="button" data-copy="cvv">复制</button></div>
+    <div class="note">模拟发卡机构安全页面（仅本地开发）</div>
+  </div>
+  <script type="module" src="/dev/mock-pci.js"></script>
+</body>
+</html>

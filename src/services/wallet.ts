@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { assertMinorAmount } from '../domain/money.ts';
 import { nowIso, transaction, type Db } from '../db/database.ts';
 import { AppError } from '../errors.ts';
+import type { FeeService } from './fees.ts';
 
 export type LedgerEntryType =
   | 'DEPOSIT'
@@ -16,7 +17,10 @@ export type LedgerEntryType =
   | 'AUTH_HOLD' //    WALLET: authorization approved
   | 'AUTH_RELEASE' // WALLET: reversal / expiry / decline after approval
   | 'CAPTURE' //      WALLET: clearing (consumes hold, debits any excess)
-  | 'REFUND'; //      WALLET: merchant credit / clearing reversal
+  | 'REFUND' //       WALLET: merchant credit / clearing reversal
+  | 'FEE' //          platform fee (note = issue | deposit | fx)
+  | 'FEE_REFUND' //   fee returned (e.g. card issuing failed)
+  | 'ADJUSTMENT'; //  manual admin correction (note = reason)
 
 export interface Balance {
   currency: string;
@@ -43,6 +47,15 @@ export interface LedgerMutation {
   reference?: string;
   /** Allow `available` to go negative (network-forced debits only). */
   allowOverdraft?: boolean;
+  note?: string;
+}
+
+export interface DepositResult extends Balance {
+  /** Gross amount received. */
+  amount: number;
+  fee: number;
+  /** amount - fee: what landed in `available`. */
+  credited: number;
 }
 
 const toBalance = (currency: string, r?: WalletRow): Balance => ({
@@ -54,9 +67,11 @@ const toBalance = (currency: string, r?: WalletRow): Balance => ({
 
 export class WalletService {
   private readonly db: Db;
+  private readonly fees: FeeService | undefined;
 
-  constructor(db: Db) {
+  constructor(db: Db, fees?: FeeService) {
     this.db = db;
+    this.fees = fees;
   }
 
   balances(userId: string): Balance[] {
@@ -77,15 +92,59 @@ export class WalletService {
    * Credit a user's wallet. `reference` makes it idempotent (e.g. the payment/top-up id):
    * the same reference twice credits once.
    */
-  deposit(userId: string, currency: string, amount: number, reference: string): Balance {
+  deposit(userId: string, currency: string, amount: number, reference: string): DepositResult {
+    return transaction(this.db, () => this.depositInTransaction(userId, currency, amount, reference));
+  }
+
+  /** Same as deposit(), for callers that already hold a transaction (e.g. a payment-gateway callback). */
+  depositInTransaction(userId: string, currency: string, amount: number, reference: string): DepositResult {
     assertMinorAmount(amount);
     if (amount === 0) throw new AppError(400, 'invalid_amount', 'amount must be > 0');
-    return transaction(this.db, () => {
-      if (!this.hasReference(reference)) {
-        this.apply({ userId, currency, type: 'DEPOSIT', availableDelta: amount, reference });
+    const cur = currency.toUpperCase();
+    {
+      const prior = this.db
+        .prepare(`SELECT available_delta FROM ledger_entries WHERE reference = ?`)
+        .get(`fee:${reference}`) as { available_delta: number } | undefined;
+      if (this.hasReference(reference)) {
+        const fee = prior ? -Number(prior.available_delta) : 0;
+        return { ...this.balance(userId, cur), amount, fee, credited: amount - fee };
       }
-      return this.balance(userId, currency);
-    });
+      const { fee } = this.fees?.depositFee(userId, cur, amount) ?? { fee: 0 };
+      this.apply({ userId, currency: cur, type: 'DEPOSIT', availableDelta: amount, reference });
+      if (fee > 0) this.apply({ userId, currency: cur, type: 'FEE', availableDelta: -fee, reference: `fee:${reference}`, note: 'deposit' });
+      return { ...this.balance(userId, cur), amount, fee, credited: amount - fee };
+    }
+  }
+
+  /** Recent journal entries for a user (admin view). */
+  entries(userId: string, limit = 50) {
+    return this.db
+      .prepare(
+        `SELECT id, currency, type, available_delta AS availableDelta, reserved_delta AS reservedDelta, held_delta AS heldDelta,
+                card_id AS cardId, reference, note, created_at AS createdAt
+         FROM ledger_entries WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(userId, limit);
+  }
+
+  /** Fee revenue per currency and fee kind (FEE minus FEE_REFUND). */
+  feeRevenue(): Array<{ currency: string; kind: string; amount: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT currency, COALESCE(note, 'other') AS kind, -SUM(available_delta + reserved_delta + held_delta) AS amount
+         FROM ledger_entries WHERE type IN ('FEE', 'FEE_REFUND') GROUP BY currency, kind ORDER BY currency, kind`,
+      )
+      .all() as Array<{ currency: string; kind: string; amount: number }>;
+    return rows.map((r) => ({ ...r, amount: Number(r.amount) }));
+  }
+
+  /** Platform-wide totals per currency. */
+  totals(): Array<{ currency: string; available: number; reserved: number; held: number; users: number }> {
+    return (
+      this.db
+        .prepare('SELECT currency, SUM(available) AS available, SUM(reserved) AS reserved, SUM(held) AS held, COUNT(*) AS users FROM wallets GROUP BY currency ORDER BY currency')
+        .all() as Array<Record<string, number | string>>
+    ).map((r) => ({ currency: String(r.currency), available: Number(r.available), reserved: Number(r.reserved), held: Number(r.held), users: Number(r.users) }));
   }
 
   hasReference(reference: string): boolean {
@@ -120,9 +179,9 @@ export class WalletService {
       .run(e.availableDelta, reservedDelta, heldDelta, now, e.userId, e.currency);
     this.db
       .prepare(
-        `INSERT INTO ledger_entries (id, user_id, currency, type, available_delta, reserved_delta, held_delta, card_id, reference, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ledger_entries (id, user_id, currency, type, available_delta, reserved_delta, held_delta, card_id, reference, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(randomUUID(), e.userId, e.currency, e.type, e.availableDelta, reservedDelta, heldDelta, e.cardId ?? null, e.reference ?? null, now);
+      .run(randomUUID(), e.userId, e.currency, e.type, e.availableDelta, reservedDelta, heldDelta, e.cardId ?? null, e.reference ?? null, e.note ?? null, now);
   }
 }

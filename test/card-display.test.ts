@@ -1,0 +1,324 @@
+// Non-personalized cards by default, platform-level real-name verification (KYC), and the secure-iframe card details flow.
+
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { beforeEach, describe, it } from 'node:test';
+import type { FastifyInstance } from 'fastify';
+import { buildServices, type Services } from '../src/app.ts';
+import { openDatabase } from '../src/db/database.ts';
+import { buildServer } from '../src/http/server.ts';
+import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
+import { MockAdapter } from '../src/providers/mock/adapter.ts';
+import { ProviderRegistry } from '../src/providers/registry.ts';
+import { ProviderError } from '../src/providers/types.ts';
+
+let app: FastifyInstance;
+let services: Services;
+let mock: MockAdapter;
+
+function setup(secureFrame: boolean) {
+  const db = openDatabase(':memory:');
+  mock = new MockAdapter({ secureFrame });
+  app = buildServer({
+    apiKey: 'k'.repeat(16),
+    logger: false,
+    webApp: { cookieSecure: false, devTools: true },
+    services: () => (services = buildServices(db, new ProviderRegistry([mock], 'mock'))),
+  });
+}
+
+beforeEach(() => setup(true));
+
+function client() {
+  let cookie = '';
+  return async (method: 'GET' | 'POST', url: string, payload?: unknown) => {
+    const res = await app.inject({
+      method, url: url.startsWith('/dev/mock-pci') || url.startsWith('/admin/api') ? url : `/app/api${url}`,
+      headers: { ...(cookie ? { cookie } : {}), ...(method === 'POST' ? { 'content-type': 'application/json' } : {}) },
+      payload: method === 'POST' ? JSON.stringify(payload ?? {}) : undefined,
+    });
+    const set = res.headers['set-cookie'];
+    if (set) cookie = String(set).split(';')[0]!;
+    return res;
+  };
+}
+type Client = ReturnType<typeof client>;
+
+const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+
+async function signedUp(): Promise<{ c: Client; email: string }> {
+  const c = client();
+  const email = `${randomUUID()}@example.com`;
+  assert.equal((await c('POST', '/auth/register', { email, password: 'passw0rd!' })).statusCode, 201);
+  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1];
+  assert.equal((await c('POST', '/auth/verify-email', { token })).statusCode, 200);
+  return { c, email };
+}
+
+async function stepUp(c: Client, email: string) {
+  await c('POST', '/step-up/start');
+  const code = /([0-9]{6})/.exec(lastMail(email).bodyText!)![1];
+  assert.equal((await c('POST', '/step-up/verify', { code })).statusCode, 200);
+}
+
+// Smallest byte strings that sniff as images; content is irrelevant to the platform.
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString('base64');
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]).toString('base64');
+
+const kycBody = (over: Record<string, unknown> = {}) => ({
+  name: { firstName: 'San', lastName: 'Zhang' }, dateOfBirth: '1990-02-03', nationality: 'US',
+  address: { line1: '1 Main St', city: 'NYC', postcode: '10001', country: 'US' },
+  identification: { type: 'ID_CARD', number: 'X1234567', country: 'US', expiryDate: '2099-01-01' },
+  documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'ID_BACK', data: PNG }, { kind: 'SELFIE', data: JPEG }],
+  screeningConsent: true,
+  ...over,
+});
+
+const personalizedOf = (cardId: string) => {
+  const card = services.cards.get(cardId);
+  return mock.cards.get(card.providerCardId!)!.input.personalized;
+};
+
+async function adminClient() {
+  const u = await signedUp();
+  const id = (services.db.prepare('SELECT id FROM users WHERE email = ?').get(u.email) as { id: string }).id;
+  services.users.setRole(id, 'admin');
+  return u.c;
+}
+
+describe('non-personalized by default, platform-level real-name verification', () => {
+  it('issues without KYC; approved platform KYC upgrades the upstream cardholder and personalizes later cards', async () => {
+    const { c } = await signedUp();
+    assert.equal((await c('GET', '/me')).json().cardholder, null);
+    assert.equal((await c('GET', '/me')).json().kyc.status, 'NONE');
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+
+    const first = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal(first.status, 'ACTIVE');
+    const ch = (await c('GET', '/me')).json().cardholder;
+    assert.equal(ch.type, 'DELEGATE');
+    assert.equal(personalizedOf(first.id), false);
+
+    const sub = await c('POST', '/kyc', kycBody());
+    assert.equal(sub.statusCode, 201, sub.body);
+    assert.equal(sub.json().status, 'PENDING');
+    assert.equal((await c('POST', '/kyc', kycBody())).json().error.code, 'kyc_pending');
+    // Pending review changes nothing upstream.
+    assert.equal(services.cardholders.get(ch.id).type, 'DELEGATE');
+
+    const a = await adminClient();
+    const list = (await a('GET', '/admin/api/kyc?status=PENDING')).json();
+    assert.equal(list.total, 1);
+    const detail = (await a('GET', `/admin/api/kyc/${list.items[0].id}`)).json();
+    assert.equal(detail.identity.identification.number, 'X1234567');
+    assert.deepEqual(detail.documents.map((d: { kind: string }) => d.kind), ['ID_FRONT', 'ID_BACK', 'SELFIE']);
+    const img = await a('GET', `/admin/api/kyc/${list.items[0].id}/documents/${detail.documents[1].id}`);
+    assert.equal(img.headers['content-type'], 'image/png');
+    assert.equal(img.headers['cache-control'], 'no-store');
+    assert.equal(img.rawPayload.toString('base64'), PNG);
+
+    const approved = (await a('POST', `/admin/api/kyc/${list.items[0].id}/approve`)).json();
+    assert.equal(approved.submission.status, 'APPROVED');
+    assert.equal(approved.sync.length, 1);
+    assert.equal(approved.sync[0].error, undefined);
+    assert.equal(approved.sync[0].cardholder.type, 'INDIVIDUAL', 'same upstream cardholder upgraded');
+    assert.equal(approved.sync[0].cardholder.id, ch.id);
+    assert.equal((await c('GET', '/me')).json().kyc.status, 'APPROVED');
+    assert.equal((await c('POST', '/kyc', kycBody())).json().error.code, 'already_verified');
+    assert.equal((await a('POST', `/admin/api/kyc/${list.items[0].id}/reject`, { reason: 'late' })).json().error.code, 'kyc_not_pending');
+
+    const second = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal(personalizedOf(second.id), true);
+    assert.equal(personalizedOf(first.id), false, 'existing cards keep their form');
+  });
+
+  it('verified before any card: the first cardholder is created INDIVIDUAL from the platform identity', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/kyc', kycBody({ identification: { type: 'PASSPORT', number: 'E7654321', country: 'US', expiryDate: '2099-01-01' }, documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'SELFIE', data: JPEG }] }));
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    assert.deepEqual((await a('POST', `/admin/api/kyc/${id}/approve`)).json().sync, [], 'no cardholder yet');
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const sent: unknown[] = [];
+    const orig = mock.createCardholder.bind(mock);
+    mock.createCardholder = async (input) => { sent.push(input); return orig(input); };
+    const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal((await c('GET', '/me')).json().cardholder.type, 'INDIVIDUAL');
+    assert.equal(personalizedOf(card.id), true);
+    const input = sent[0] as { type: string; identification: { number: string; frontFileId?: string } };
+    assert.equal(input.type, 'INDIVIDUAL');
+    assert.equal(input.identification.number, 'E7654321');
+  });
+
+  it('rejection is shown to the user, who can resubmit', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    assert.equal((await a('POST', `/admin/api/kyc/${id}/reject`, {})).statusCode, 400, 'reason required');
+    await a('POST', `/admin/api/kyc/${id}/reject`, { reason: '照片模糊' });
+    const st = (await c('GET', '/kyc')).json();
+    assert.deepEqual([st.status, st.rejectReason], ['REJECTED', '照片模糊']);
+    assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
+  });
+
+  it('validates identity and documents', async () => {
+    const { c } = await signedUp();
+    const code = async (b: unknown) => (await c('POST', '/kyc', b)).json().error.code;
+    assert.equal((await c('POST', '/kyc', kycBody({ screeningConsent: false }))).statusCode, 400);
+    assert.equal(await code(kycBody({ documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'SELFIE', data: JPEG }] })), 'kyc_documents_missing', 'ID card needs the back');
+    assert.equal(await code(kycBody({ documents: [{ kind: 'ID_FRONT', data: Buffer.from('<svg/>').toString('base64') }, { kind: 'ID_BACK', data: JPEG }, { kind: 'SELFIE', data: JPEG }] })), 'kyc_document_type');
+    assert.equal(await code(kycBody({ identification: { type: 'ID_CARD', number: 'X1', country: 'US', expiryDate: '2001-01-01' } })), 'validation_error');
+    assert.equal(await code(kycBody({ identification: { type: 'ID_CARD', number: 'X1234', country: 'US', expiryDate: '2001-01-01' } })), 'kyc_document_expired');
+  });
+
+  it('keeps identity and images encrypted at rest, and non-admins out', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/kyc', kycBody());
+    const row = services.db.prepare('SELECT identity_sealed FROM kyc_submissions').get() as { identity_sealed: string };
+    assert.ok(!row.identity_sealed.includes('X1234567'));
+    const doc = services.db.prepare('SELECT data_sealed FROM kyc_documents LIMIT 1').get() as { data_sealed: Uint8Array };
+    assert.ok(!Buffer.from(doc.data_sealed).toString('base64').includes(JPEG.slice(0, 8)));
+    assert.equal((await c('GET', '/admin/api/kyc')).statusCode, 403);
+  });
+
+  it('records a per-channel sync failure without failing the approval; admin can retry', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const orig = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async () => { throw new ProviderError({ provider: 'mock', message: 'upstream down', retryable: true }); };
+    const r = (await a('POST', `/admin/api/kyc/${id}/approve`)).json();
+    assert.equal(r.submission.status, 'APPROVED');
+    assert.match(r.sync[0].error, /upstream down/);
+    assert.match((await c('GET', '/me')).json().cardholder.syncError, /upstream down/);
+    mock.updateCardholder = orig;
+    const userId = r.submission.userId;
+    const retry = (await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json();
+    assert.equal(retry.sync[0].cardholder.type, 'INDIVIDUAL');
+    assert.equal(retry.sync[0].cardholder.syncError, null);
+  });
+});
+
+describe('issuing webhooks', () => {
+  it('reissue updates the masked number; transaction activity pulls events for that card', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    const providerId = services.cards.get(card.id).providerCardId!;
+    const hook = (body: object) => services.webhooks.handle('mock', { rawBody: JSON.stringify(body), headers: {} });
+
+    assert.equal(await hook({ id: 'r1', type: 'card.reissued', providerId, maskedPan: '************9999' }), 'processed');
+    assert.equal(services.cards.get(card.id).maskedPan, '************9999');
+
+    const synced: string[] = [];
+    services.transactions.syncCard = async (id) => { synced.push(id); return { fetched: 0, applied: 0 }; };
+    assert.equal(await hook({ id: 'a1', type: 'card.activity', providerId }), 'processed');
+    assert.equal(await hook({ id: 'a1', type: 'card.activity', providerId }), 'duplicate');
+    assert.equal(await hook({ id: 'a2', type: 'card.activity', providerId: 'unknown' }), 'ignored');
+    assert.deepEqual(synced, [card.id]);
+  });
+});
+
+describe('secure iframe card details', () => {
+  async function withCard() {
+    const u = await signedUp();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const card = (await u.c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    await stepUp(u.c, u.email);
+    return { ...u, card };
+  }
+
+  it('returns a one-minute iframe URL instead of the PAN, redeemable once', async () => {
+    const { c, card } = await withCard();
+    const res = await c('GET', `/cards/${card.id}/sensitive`);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    const d = res.json();
+    assert.equal(d.mode, 'iframe');
+    assert.equal(d.pan, undefined);
+    assert.equal(d.cvv, undefined);
+    const providerCardId = services.cards.get(card.id).providerCardId!;
+    assert.equal(d.messagePrefix, `${providerCardId}:details:`);
+    assert.ok(Date.parse(d.expiresAt) > Date.now());
+
+    const url = new URL(d.url, 'http://localhost');
+    const { token } = JSON.parse(decodeURIComponent(url.hash.slice(1)));
+    const cardParam = url.searchParams.get('card');
+    const redeem = await c('POST', '/dev/mock-pci/details', { token, card: cardParam });
+    assert.equal(redeem.statusCode, 200);
+    assert.match(redeem.json().pan, /^[0-9]{16}$/);
+    assert.equal((await c('POST', '/dev/mock-pci/details', { token, card: cardParam })).statusCode, 401, 'one use');
+  });
+
+  it('allows the frame in CSP and lets only our app frame the mock page', async () => {
+    const page = await app.inject({ method: 'GET', url: '/' });
+    assert.match(String(page.headers['content-security-policy']), /frame-src 'self'/);
+    assert.match(String(page.headers['content-security-policy']), /frame-ancestors 'none'/);
+    const frame = await app.inject({ method: 'GET', url: '/dev/mock-pci.html' });
+    assert.equal(frame.statusCode, 200);
+    assert.match(String(frame.headers['content-security-policy']), /frame-ancestors 'self'/);
+    assert.equal(frame.headers['x-frame-options'], 'SAMEORIGIN');
+  });
+
+  it('falls back to direct details when the channel has no hosted display', async () => {
+    setup(false);
+    const { c, card } = await withCard();
+    const d = (await c('GET', `/cards/${card.id}/sensitive`)).json();
+    assert.equal(d.mode, 'direct');
+    assert.match(d.pan, /^[0-9]{16}$/);
+    assert.doesNotMatch(String((await app.inject({ method: 'GET', url: '/' })).headers['content-security-policy']), /frame-src/);
+  });
+
+  it('hides the mock page when dev tools are off', async () => {
+    const db = openDatabase(':memory:');
+    const prod = buildServer({
+      apiKey: 'k'.repeat(16), logger: false,
+      webApp: { cookieSecure: true, devTools: false },
+      services: () => buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock')),
+    });
+    assert.equal((await prod.inject({ method: 'GET', url: '/dev/mock-pci.html' })).statusCode, 404);
+  });
+});
+
+describe('Airwallex secure iframe', () => {
+  function airwallex(cardDetails?: 'iframe' | 'api') {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const fetchImpl = (async (input: string | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      calls.push({ url, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.endsWith('/authentication/login')) return Response.json({ token: 'bearer', expires_at: new Date(Date.now() + 1800_000).toISOString() });
+      if (url.endsWith('/issuing/pantokens/create')) return Response.json({ token: 'pan-token', expires_at: '2030-03-22T00:29:34.558+0000' });
+      return Response.json({ card_number: '4111111111111111', cvv: '123', expiry_month: 1, expiry_year: 2030 });
+    }) as typeof fetch;
+    const a = new AirwallexAdapter({ baseUrl: 'https://api.sandbox.airwallex.com', clientId: 'c', apiKey: 'k', webhookSecret: 's', fetchImpl, cardDetails });
+    return { a, calls };
+  }
+
+  it('creates a PAN token and builds the iframe URL; raw details are disabled', async () => {
+    const { a, calls } = airwallex();
+    assert.deepEqual(a.frameOrigins, ['https://airwallex.com']);
+    const f = await a.createCardDetailsFrame!('card-1', { lang: 'zh' });
+    assert.deepEqual(calls.at(-1), { url: 'https://api.sandbox.airwallex.com/api/v1/issuing/pantokens/create', body: { card_id: 'card-1' } });
+    const url = new URL(f.url);
+    assert.equal(url.origin + url.pathname, 'https://airwallex.com/issuing/pci/v2/card-1/details');
+    const hash = JSON.parse(decodeURIComponent(url.hash.slice(1)));
+    assert.deepEqual(Object.keys(hash).sort(), ['langKey', 'rules', 'token']);
+    assert.equal(hash.token, 'pan-token');
+    assert.equal(hash.langKey, 'zh');
+    assert.equal(f.messagePrefix, 'card-1:details:');
+    assert.equal(f.expiresAt, '2030-03-22T00:29:34.558Z');
+    await assert.rejects(a.getSensitiveDetails('card-1'), (e: unknown) => e instanceof ProviderError && e.code === 'pan_api_disabled');
+  });
+
+  it("drops an unsupported language and, in 'api' mode, serves raw details without a frame", async () => {
+    const { a } = airwallex();
+    const hash = JSON.parse(decodeURIComponent(new URL((await a.createCardDetailsFrame!('c', { lang: 'xx' })).url).hash.slice(1)));
+    assert.equal(hash.langKey, undefined);
+    const api = airwallex('api').a;
+    assert.equal(api.createCardDetailsFrame, undefined);
+    assert.equal((await api.getSensitiveDetails('c')).pan, '4111111111111111');
+  });
+});

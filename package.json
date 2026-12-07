@@ -11,14 +11,21 @@
     "dev": "node --watch --env-file-if-exists=.env src/index.ts",
     "start": "node --env-file-if-exists=.env src/index.ts",
     "typecheck": "tsc",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "seed": "node --env-file-if-exists=.env scripts/seed-demo.ts",
+    "admin:create": "node --env-file-if-exists=.env scripts/create-admin.ts"
   },
   "dependencies": {
+    "@fastify/static": "^11.0.0",
     "fastify": "^5.12.8",
+    "nodemailer": "^10.6.3",
+    "qrcode": "^1.5.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/nodemailer": "^8.0.2",
+    "@types/qrcode": "^1.5.6",
     "typescript": "^7.0.2"
   }
 }

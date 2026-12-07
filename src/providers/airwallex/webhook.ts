@@ -1,6 +1,16 @@
 // Airwallex webhook verification + normalization.
-// Signature: hex(HMAC-SHA256(secret, x-timestamp + rawBody)), compared with the x-signature header.
-// Verify this scheme against your account's webhook docs before going live.
+// Signature (docs: developer-tools/webhooks/listen-for-webhook-events): hex(HMAC-SHA256(secret,
+// x-timestamp + rawBody)) compared with x-signature; x-timestamp is in milliseconds. Delivery is
+// at-least-once and unordered: dedupe on payload.id (WebhookService) and keep terminal states sticky.
+//
+// Issuing events (docs: .../listen-for-webhook-events/issuing) and how they are handled:
+//   issuing.cardholder.{incomplete,pending,ready,disabled,deleted}   → cardholder.status
+//   issuing.card.{pending,failed,active,inactive,blocked,lost,stolen,closed,expired}, .modified → card.status
+//   issuing.reissue.succeeded                                         → card.reissued
+//   issuing.card_transaction_event.{success,failed,enriched}          → card.transaction_event
+//   issuing.card_transaction.*, issuing.card_transaction_lifecycle.*,
+//   issuing.transaction.{succeeded,failed} (legacy)                   → card.activity (pull events via API)
+//   issuing.card.low_remaining_transaction_limit, issuing.transaction_dispute.* → stored, not acted on
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { CARDHOLDER_STATUSES } from '../../domain/types.ts';
@@ -52,6 +62,8 @@ const CARDHOLDER_PREFIX = 'issuing.cardholder.';
 const CARD_PREFIX = 'issuing.card.';
 const TX_EVENT_PREFIX = 'issuing.card_transaction_event.';
 const CARD_STATUS_EVENTS = new Set(['pending', 'failed', 'active', 'inactive', 'blocked', 'closed', 'expired', 'lost', 'stolen']);
+/** Transaction-related events whose payload is not a card_transaction_event: treat as "pull this card's events". */
+const ACTIVITY_PREFIXES = ['issuing.card_transaction.', 'issuing.card_transaction_lifecycle.', 'issuing.transaction.', TX_EVENT_PREFIX];
 
 export function normalizeAirwallexEvent(rawBody: string): NormalizedEvent {
   let payload: AwxWebhookPayload;
@@ -73,14 +85,20 @@ export function normalizeAirwallexEvent(rawBody: string): NormalizedEvent {
     const suffix = type.slice(CARDHOLDER_PREFIX.length).toUpperCase();
     // The event name is authoritative; fall back to the body for non-status events.
     const rawStatus = (CARDHOLDER_STATUSES as readonly string[]).includes(suffix) ? suffix : str('status');
-    if (id && rawStatus) return { kind: 'cardholder.status', eventId, providerCardholderId: id, status: mapCardholderStatus(rawStatus), raw: payload };
+    // type flips DELEGATE → INDIVIDUAL when a real-name upgrade is approved.
+    const chType = str('type');
+    const holderType = chType === 'INDIVIDUAL' || chType === 'DELEGATE' ? chType : undefined;
+    if (id && rawStatus) {
+      return { kind: 'cardholder.status', eventId, providerCardholderId: id, status: mapCardholderStatus(rawStatus), ...(holderType ? { type: holderType } : {}), raw: payload };
+    }
   }
 
   if (type.startsWith(CARD_PREFIX)) {
     const id = str('card_id');
     const suffix = type.slice(CARD_PREFIX.length);
     // Status events carry the state in their name; issuing.card.modified relies on the body.
-    const rawStatus = CARD_STATUS_EVENTS.has(suffix) ? suffix.toUpperCase() : str('card_status');
+    // Only status events and .modified carry a status; e.g. .low_remaining_transaction_limit does not.
+    const rawStatus = CARD_STATUS_EVENTS.has(suffix) ? suffix.toUpperCase() : suffix === 'modified' ? str('card_status') : undefined;
     if (id && rawStatus) return { kind: 'card.status', eventId, providerCardId: id, status: mapCardStatus(rawStatus), raw: payload };
   }
 
@@ -90,6 +108,14 @@ export function normalizeAirwallexEvent(rawBody: string): NormalizedEvent {
     const event = fromTransactionEvent(obj as unknown as AwxCardTransactionEvent);
     if (type === `${TX_EVENT_PREFIX}failed`) event.result = 'DECLINED';
     return { kind: 'card.transaction_event', eventId, event, raw: payload };
+  }
+
+  if (type === 'issuing.reissue.succeeded' && str('card_id')) {
+    return { kind: 'card.reissued', eventId, providerCardId: str('card_id')!, maskedPan: str('new_masked_card_number'), raw: payload };
+  }
+
+  if (ACTIVITY_PREFIXES.some((p) => type.startsWith(p)) && str('card_id')) {
+    return { kind: 'card.activity', eventId, providerCardId: str('card_id')!, type, raw: payload };
   }
 
   return { kind: 'other', eventId, type, raw: payload };

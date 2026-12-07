@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
-import { toCreateCardBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
+import { toCreateCardBody, toCreateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
 import { signAirwallexWebhook } from '../src/providers/airwallex/webhook.ts';
 import { ProviderError, WebhookVerificationError } from '../src/providers/types.ts';
 
@@ -58,6 +58,24 @@ describe('Airwallex mapper', () => {
       { interval: 'ALL_TIME', amount: 123.45 },
       { interval: 'PER_TRANSACTION', amount: 5 },
     ]);
+  });
+
+  it('sends only email and mobile for a DELEGATE cardholder', () => {
+    const base = {
+      email: 'a@example.com',
+      mobileNumber: '+6591234567',
+      name: { firstName: 'A', lastName: 'B' },
+      dateOfBirth: '1990-01-01',
+      address: { line1: '1 St', city: 'SG', postcode: '000001', country: 'SG' },
+      screeningConsent: true,
+    };
+    assert.deepEqual(toCreateCardholderBody({ ...base, type: 'DELEGATE' }), {
+      type: 'DELEGATE',
+      email: 'a@example.com',
+      mobile_number: '+6591234567',
+    });
+    const individual = toCreateCardholderBody({ ...base, type: 'INDIVIDUAL' }) as { individual?: { date_of_birth?: string } };
+    assert.equal(individual.individual?.date_of_birth, '1990-01-01');
   });
 
   it('handles zero-decimal currencies', () => {
@@ -122,5 +140,26 @@ describe('Airwallex webhooks', () => {
     const ev = a.parseWebhook({ rawBody: b, headers: { 'x-timestamp': ts, 'x-signature': signAirwallexWebhook(SECRET, ts, b) } });
     assert.equal(ev.kind, 'cardholder.status');
     assert.equal(ev.kind === 'cardholder.status' && ev.status, 'READY');
+  });
+
+  const deliver = (payload: object) => {
+    const b = JSON.stringify(payload);
+    const ts = String(Date.now());
+    return a.parseWebhook({ rawBody: b, headers: { 'x-timestamp': ts, 'x-signature': signAirwallexWebhook(SECRET, ts, b) } });
+  };
+
+  it('maps the documented Issuing events', () => {
+    assert.equal((deliver({ id: 'e3', name: 'issuing.cardholder.incomplete', data: { object: { cardholder_id: 'ch' } } }) as { status: string }).status, 'INCOMPLETE');
+    const reissue = deliver({ id: 'e4', name: 'issuing.reissue.succeeded', data: { card_id: 'c1', new_masked_card_number: '************4242', reissue_reason: 'CARD_RENEWAL' } });
+    assert.deepEqual({ ...reissue, raw: undefined }, { kind: 'card.reissued', eventId: 'e4', providerCardId: 'c1', maskedPan: '************4242', raw: undefined });
+    for (const name of ['issuing.transaction.succeeded', 'issuing.transaction.failed', 'issuing.card_transaction.cleared', 'issuing.card_transaction_lifecycle.modified']) {
+      const ev = deliver({ id: name, name, data: { object: { card_id: 'c1', transaction_id: 't1' } } });
+      assert.equal(ev.kind, 'card.activity', name);
+    }
+    // A transaction-event delivery that does not look like one still triggers a pull.
+    assert.equal(deliver({ id: 'e5', name: 'issuing.card_transaction_event.enriched', data: { card_id: 'c1' } }).kind, 'card.activity');
+    // Alerts carry no status and must not change the card.
+    assert.equal(deliver({ id: 'e6', name: 'issuing.card.low_remaining_transaction_limit', data: { card_id: 'c1', card_status: 'ACTIVE' } }).kind, 'other');
+    assert.equal(deliver({ id: 'e7', name: 'issuing.transaction_dispute.won', data: { id: 'd1' } }).kind, 'other');
   });
 });

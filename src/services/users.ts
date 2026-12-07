@@ -2,19 +2,45 @@ import { randomUUID } from 'node:crypto';
 import { nowIso, type Db } from '../db/database.ts';
 import { conflict, notFound } from '../errors.ts';
 
+export type UserRole = 'user' | 'admin';
+
 export interface User {
   id: string;
   email: string;
+  role: UserRole;
+  emailVerified: boolean;
+  totpEnabled: boolean;
+  disabled: boolean;
+  /** Per-user card limit override; null = platform default. */
+  maxCards: number | null;
+  /** Per-user single-use card limit override; null = platform default. */
+  maxSingleUseCards: number | null;
   createdAt: string;
 }
 
-interface UserRow {
+export interface UserRow {
   id: string;
   email: string;
+  role: UserRole;
+  email_verified_at: string | null;
+  disabled_at: string | null;
+  totp_secret: string | null;
+  max_cards: number | null;
+  max_single_use_cards: number | null;
   created_at: string;
 }
 
-const toUser = (r: UserRow): User => ({ id: r.id, email: r.email, createdAt: r.created_at });
+export const toUser = (r: UserRow): User => ({
+  id: r.id,
+  email: r.email,
+  role: r.role ?? 'user',
+  emailVerified: Boolean(r.email_verified_at),
+  totpEnabled: Boolean(r.totp_secret),
+  disabled: Boolean(r.disabled_at),
+  maxCards: r.max_cards ?? null,
+  maxSingleUseCards: r.max_single_use_cards ?? null,
+  createdAt: r.created_at,
+});
 
 export class UserService {
   private readonly db: Db;
@@ -28,14 +54,46 @@ export class UserService {
     if (this.db.prepare('SELECT 1 FROM users WHERE email = ?').get(normalized)) {
       throw conflict('email_taken', 'A user with this email already exists');
     }
-    const row: UserRow = { id: randomUUID(), email: normalized, created_at: nowIso() };
-    this.db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)').run(row.id, row.email, row.created_at);
-    return toUser(row);
+    const id = randomUUID();
+    this.db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)').run(id, normalized, nowIso());
+    return this.get(id);
   }
 
   get(id: string): User {
     const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
     if (!row) throw notFound('User');
     return toUser(row);
+  }
+
+  findByEmail(email: string): User | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase()) as UserRow | undefined;
+    return row ? toUser(row) : undefined;
+  }
+
+  search(q: string | undefined, limit: number, offset: number): { items: User[]; total: number } {
+    const where = q ? 'WHERE email LIKE ?' : '';
+    const args = q ? [`%${q.trim().toLowerCase()}%`] : [];
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM users ${where}`).get(...args) as { n: number }).n);
+    const rows = this.db.prepare(`SELECT * FROM users ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as unknown as UserRow[];
+    return { items: rows.map(toUser), total };
+  }
+
+  setDisabled(id: string, disabled: boolean): User {
+    this.get(id);
+    this.db.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').run(disabled ? nowIso() : null, id);
+    if (disabled) this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    return this.get(id);
+  }
+
+  /** undefined leaves a limit as is; null falls back to the platform default. */
+  setMaxCards(id: string, limits: { regular?: number | null; singleUse?: number | null }): User {
+    this.get(id);
+    if (limits.regular !== undefined) this.db.prepare('UPDATE users SET max_cards = ? WHERE id = ?').run(limits.regular, id);
+    if (limits.singleUse !== undefined) this.db.prepare('UPDATE users SET max_single_use_cards = ? WHERE id = ?').run(limits.singleUse, id);
+    return this.get(id);
+  }
+
+  setRole(id: string, role: UserRole): void {
+    this.db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, id);
   }
 }

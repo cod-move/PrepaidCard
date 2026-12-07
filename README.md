@@ -8,11 +8,120 @@
 
 ```powershell
 npm install
-copy .env.example .env    # 先改 PLATFORM_API_KEY；默认使用 mock 渠道
-npm run dev
+copy .env.example .env    # 改 PLATFORM_API_KEY、APP_SECRET，给 DEMO_PASSWORD / ADMIN_PASSWORD 设密码；默认使用 mock 渠道
+npm run dev               # 用户端 http://localhost:3000 ，管理后台 http://localhost:3000/admin/
+npm run admin:create      # 创建（或提升）管理员账户 ADMIN_EMAIL / ADMIN_PASSWORD
+npm run seed              # 另开一个终端：示例卡产品与费率 + 演示账户（DEMO_EMAIL / DEMO_PASSWORD）和示例数据
 npm test
 npm run typecheck
 ```
+
+## 用户端网页
+
+由同一个服务托管在 `/`。使用原生 ES modules，不需要构建步骤。PC 和移动端用同一套代码：
+
+- **PC（宽度 > 860px）**：左侧边栏导航，卡片详情页左右两栏
+- **移动端**：顶部栏加底部 Tab 栏，卡片可横向滑动，弹窗变成底部抽屉，输入框字号 16px（防止 iOS 自动放大），并适配刘海屏安全区
+- **页面**：登录/注册/找回密码、总览（余额、卡片、最近交易）、卡片列表、卡片详情（查看卡号 30 秒后自动隐藏、冻结/解冻、充值、注销、交易记录）、全部交易、我的（邮箱验证、安全设置、费率说明、实名认证、钱包）
+- **本地邮件**：没有配置 SMTP（后台"系统设置"或 `SMTP_URL`）时邮件不会发出，只记在 `email_outbox` 表里；开发模式下页面上有"查看邮件"按钮，可直接点开验证链接、看验证码
+- **本地演示工具**：`DEFAULT_PROVIDER=mock` 时默认开启（也可用 `ENABLE_DEV_TOOLS` 控制），提供"模拟支付"充值通道（未启用 BEpusdt 时，订单页有"模拟到账"按钮）和"模拟一笔消费"，走的是和生产环境相同的入账、授权和记账代码
+
+**用户端 API**（`/app/api/*`）：
+- 用户用邮箱加密码登录，密码用 scrypt 哈希存储
+- 会话 token 放在 HttpOnly、SameSite=Lax 的 Cookie 里，数据库只保存它的 sha256
+- 所有写请求必须是 `application/json`，用于防 CSRF
+- 每个接口都校验资源是否属于当前用户
+- 页面设置了严格的 CSP（禁止内联脚本和内联样式）
+
+## 账户安全
+
+| 功能 | 说明 |
+|---|---|
+| 邮箱验证 | 注册后发送验证链接（24 小时有效，一次性）。**未验证邮箱不能实名认证、不能开卡**（`email_not_verified`） |
+| 找回密码 | `/auth/forgot` 不论邮箱是否存在都返回同样结果（防止枚举账户）；重置链接 1 小时有效、一次性；重置后**所有设备退出登录**并发通知邮件 |
+| 查看卡号前二次验证 | `/cards/:id/sensitive` 要求当前会话在 5 分钟内完成过二次验证，否则返回 403 `step_up_required`，前端自动弹出验证框后重试。验证状态绑定在会话上，其他设备不共享 |
+| 二次验证方式 | 默认邮箱验证码（6 位，10 分钟，最多错 5 次）；用户可在"我的 → 安全"绑定身份验证器（TOTP，兼容 Google Authenticator 等），绑定后改用动态码，同一动态码不能重复使用。TOTP 密钥用 `APP_SECRET` 派生的 AES-256-GCM 加密存储 |
+| 限流 | 登录（同 IP+邮箱 15 分钟 10 次）、注册、找回密码、发送/校验验证码都有限流（429 `rate_limited`）。目前是单进程内存限流，多实例部署要换成 Redis |
+| 停用账户 | 管理员停用后，该用户已有会话立即失效，再登录返回 `account_disabled` |
+
+链接和验证码在数据库里只存 sha256。
+
+## 卡产品与费率
+
+- **卡产品（BIN）**：管理员在后台配置名称、**发卡渠道**、BIN（6/8 位）、是否上架。每个产品绑定一个上游渠道，用户开卡时选择产品，平台在该渠道下创建持卡人和卡，并把 BIN 传给上游（Airwallex `program.bin`，需要先在渠道开通该 BIN）。渠道停用后，绑定它的产品对用户自动隐藏。不配置产品时使用默认渠道和渠道默认 BIN。
+- **卡类型**：产品可设为"普通卡 + 一次性卡""仅普通卡"或"仅一次性卡"。一次性卡还需要产品所在渠道支持并开启（渠道管理里的"允许开一次性卡"），否则用户在该产品下只能开普通卡。一次性卡不能充值。
+- **开卡额度**：普通卡和一次性卡分别有最小 / 最大额度（按卡币种计，最大 0 = 不限）。平台默认在"系统设置 → 开卡数量与额度"，产品可单独设置并优先生效。预存卡校验开卡划入的额度，以及充值后的卡内总额；钱包扣款卡校验累计上限，未设上限时校验单笔限额。
+- **产品单独定价**：产品可以单独设置开卡费、一次性卡开卡费和换汇费，留空则沿用全局 / 币种默认值。后台产品列表会显示"默认 x"表示当前生效的回落值。
+- **费率规则**（`fee_rules`），按"最具体的规则优先"匹配：用户专属 > 指定卡产品 > 指定币种 > 平台默认；没有规则即免费。
+
+| 类型 | 计算 | 何时收取 |
+|---|---|---|
+| 开卡费 ISSUE | 固定金额（按卡产品 + 卡币种） | 开卡时从钱包扣除；上游明确拒绝开卡时自动退回（`FEE_REFUND`） |
+| 一次性卡开卡费 ISSUE_SINGLE_USE | 同上，只对一次性卡 | 同开卡费。没有匹配的一次性卡规则时，一次性卡按 ISSUE 收取；有任何匹配的（哪怕是平台默认）就用它 |
+| 充值手续费 DEPOSIT | 比例 + 固定金额，不超过充值金额 | 充值到账时扣除，返回 `{ amount, fee, credited }` |
+| 换汇费 FX | 比例，按商户币种或卡产品设置（可设默认） | 商户币种 ≠ 卡币种时收取。钱包扣款卡在授权时连同手续费一起冻结，入账时扣除；撤销时一并释放；退款不退换汇费。费率在第一次看到这笔交易时锁定 |
+
+所有手续费都记为账本里的 `FEE` 分录（`note` = issue / deposit / fx），后台概览按币种和类型汇总手续费收入。
+
+## 钱包充值（支付网关）
+
+支付网关和发卡渠道一样做成适配器（`src/payments/types.ts` 的 `PaymentGateway`），目前接入 **BEpusdt**（`src/payments/bepusdt.ts`），在 `app.ts` 的 `gateways` 列表里注册新网关，第一个启用的网关接新订单。
+
+1. 用户在"总览 / 我的 → 充值"选择币种和金额（显示手续费和预计到账）→ `POST /app/api/deposits`
+2. 平台在 BEpusdt 下单（`/api/v1/order/create-transaction`，`fiat` = 钱包币种，`amount` = 金额），订单页显示应付 USDT 数量、收款地址二维码、倒计时，以及 BEpusdt 收银台链接
+3. 链上到账后 BEpusdt 回调 `POST /payments/bepusdt/notify`：**校验 MD5 签名、订单号、trade_id、金额**都一致才入账（扣充值手续费），同一订单只入账一次（账本 reference = `deposit:<订单号>`），回复 `ok`
+4. 超时回调（status 3）或过了有效期标记为"已过期"；过期后若仍收到验签通过的支付成功回调，照样入账（钱已经到了）
+5. 链上到账但没回调的，管理员在"充值订单"里**人工确认到账**（需二次验证，记审计日志）
+
+签名算法按 BEpusdt 源码（`utils.EpusdtSign`）实现：去掉 `signature` 和空值（`0` 保留），按键名排序拼 `k=v&...`，末尾直接拼对接令牌，取 MD5 小写。
+
+配置在后台"系统设置 → 支付网关 · BEpusdt"：API 地址、对接令牌（加密存储）、收款币种/网络（如 `usdt.trc20`）、可充值的钱包币种、单笔上下限、订单有效期、可选的强制汇率。回调地址由 `PUBLIC_BASE_URL` 决定，**BEpusdt 必须能访问到它**，本地联调需要公网地址或内网穿透。
+
+## 不记名卡与实名认证（平台级 KYC）
+
+- 默认开**不记名卡**：用户验证邮箱后直接开卡，第一次开卡时自动在渠道建一个 DELEGATE 持卡人（只传邮箱），不需要提交身份资料。
+- **实名认证在平台层完成，不绑定某个渠道**：用户在"我的 → 实名认证"填写英文姓名、生日、国籍、地址、证件信息，并上传证件照片（`POST /app/api/kyc`）：
+  - 证件类型：护照（正面 + 手持自拍）、身份证 / 驾照（正面 + 背面 + 手持自拍），地址证明可选；
+  - 浏览器先把照片压缩成 JPEG（最长边 1600px），顺带去掉 EXIF 里的 GPS 等信息；服务端按文件头只接受 JPG / PNG / WEBP，每张不超过 5MB；
+  - 身份信息和照片都用 AES-256-GCM 加密后存入数据库（`kyc_submissions`、`kyc_documents`），密钥由 `APP_SECRET` 派生。
+- 平台工作人员在后台"实名审核"中查看资料和照片，选择**通过**或**驳回**（需填写原因，用户可见，可重新提交）。查看资料、查看每张照片、通过、驳回都写入审计日志。
+- **审核通过后同步到所有渠道**：
+  - 已有 DELEGATE 持卡人的渠道：调用渠道的更新接口升级为 INDIVIDUAL。Airwallex 在自己审核通过前仍按 DELEGATE 处理（照常可开不记名卡），通过后 `type` 变为 INDIVIDUAL（通过 `issuing.cardholder.*` Webhook 或"刷新状态"同步）；
+  - 还没有持卡人的渠道（包括以后新接入的渠道）：首次开卡时直接用平台已审核的身份创建 INDIVIDUAL 持卡人，用户不用再提交一次；
+  - 某个渠道同步失败不影响审核结果，错误记在该持卡人上（后台显示"同步失败"），可在用户详情点"同步实名到渠道"重试。
+- 实名后**新开的卡为实名卡**（`is_personalized=true`），之前开的不记名卡保持不变。
+- 证件照片目前只保存在平台，渠道只收到身份字段和证件号码。如果某个渠道要求上传证件照片（Airwallex 的 `document_front_file_id` 等字段），需要在适配器里接上它的文件上传接口。
+
+## 查看卡号（安全 iframe）
+
+查看完整卡号、有效期、CVV 前仍需二次验证。之后：
+
+- **Airwallex（默认 `AIRWALLEX_CARD_DETAILS=iframe`）**：服务端调用 `POST /api/v1/issuing/pantokens/create` 拿一个 1 分钟有效的令牌，前端用 iframe 加载 `https://airwallex.com/issuing/pci/v2/{card_id}/details#{token…}`，卡号由 Airwallex 页面直接渲染，**本平台不经手、不保存，不进入 PCI DSS 范围**。前端只接收来自该 iframe 精确来源的 postMessage（`loaded / resize / error`），30 秒后移除 iframe。CSP 的 `frame-src` 按渠道自动放行。需要 Airwallex 客户经理开通 PAN delegation。
+- **`AIRWALLEX_CARD_DETAILS=api`**：走 `GET /issuing/cards/{id}/details`，卡号经过本服务器（不落库、不记日志、`no-store`），只有平台自身通过 PCI DSS 才能用。iframe 模式下这个接口在适配器层被禁用。
+- **本地模拟渠道**：开启开发工具时，模拟渠道用本站的 `/dev/mock-pci.html` 模仿上述 iframe 流程（令牌一次性、1 分钟有效）；关闭开发工具时 `/dev/*` 一律 404。
+- 运营方 API `/v1/cards/:id/sensitive` 返回同样的结构：`{ mode: 'iframe', url, messagePrefix, expiresAt }` 或 `{ mode: 'direct', pan, cvv, … }`。
+
+## 开卡数量限制
+
+每个用户同时持有的卡片数（不含已注销、开卡失败等终态）有上限，普通卡和一次性卡分开计数：平台默认值在"系统设置 → 开卡数量与额度"（各默认 5，0 = 不限），可在用户详情里给单个用户分别单独设置（留空 = 平台默认）。超出时开卡返回 409 `card_limit_reached`；检查和插入在同一个数据库事务里，并发请求也不会超。
+
+## 管理后台
+
+地址 `/admin/`（与用户端共用登录会话，账户 `role = admin` 才能访问，接口在 `/admin/api/*`）。
+
+- **概览**：用户数、卡片状态、待审实名、待核查交易数、用户资金合计（平台负债）、手续费收入
+- **用户**：搜索、详情（实名状态、各渠道持卡人、钱包、卡片、资金流水、专属费率）、人工调整余额、停用/启用
+- **实名审核**：按状态 / 邮箱 / 姓名筛选，查看身份信息和证件照片，通过（自动同步到渠道）或驳回
+- **卡片**：按状态/邮箱/卡号后四位筛选，冻结、解冻、注销
+- **交易核查**：透支、强制入账等被标记为"待核查"的交易，填写处理说明后关闭
+- **充值订单**：按状态 / 邮箱 / 订单号 / 交易哈希查找，人工确认到账
+- **渠道管理**：查看所有上游渠道（能力、Webhook / 远程授权地址、持卡人 / 卡 / 产品数量），新增 Airwallex 渠道（沙箱 / 生产，密钥加密存储，留空表示不修改），开关一次性卡，测试连接，设为默认，停用（需填写原因）、删除（仍有持卡人、卡或产品时不允许）。`.env` 里配置的渠道只读，只能停用、改显示名或开关一次性卡
+- **产品与费率**：卡产品（BIN）管理，选择发卡渠道，单独设置开卡费 / 一次性卡开卡费 / 换汇费；全局开卡费 / 一次性卡开卡费 / 充值费 / 换汇费规则
+- **系统设置**：SMTP（含发送测试邮件）、普通卡 / 一次性卡的默认开卡数量上限和默认开卡额度、BEpusdt 支付网关。密码和令牌用 `APP_SECRET` 加密存储，保存后不再显示，也不写入审计日志
+- **邮件**：发送记录与状态（**不显示正文和验证码**，防止管理员借此接管用户账户）
+- **审计日志**：所有后台写操作（操作人、对象、详情、IP）
+
+调整余额、渠道管理、修改卡产品和费率、修改系统设置、人工确认充值都需要管理员先完成二次验证。
 
 ## 目录结构
 
@@ -25,8 +134,10 @@ src/
     airwallex/       client（token 缓存、x-api-version、x-on-behalf-of）、mapper、webhook 验签、
                      remoteAuth（实时授权验签和报文解析）、adapter
     mock/            内存实现，用于本地开发和测试
-  services/          用户、钱包账本、持卡人、卡、交易（实时授权 + 交易事件记账）、Webhook 处理
-  http/              Fastify 服务与路由：
+  security/          TOTP、AES-GCM 加密（SecretBox）、限流
+  services/          用户、认证（会话/邮箱验证/找回密码/二次验证）、令牌、邮件、费率、钱包账本、持卡人、卡、
+                     交易（实时授权 + 交易事件记账）、Webhook 处理、后台（审计）
+  http/              Fastify 服务与路由（appRoutes.ts 是用户端 API，adminRoutes.ts 是管理后台 API）：
                        /v1/*                    需要 x-api-key
                        /webhooks/:provider      上游异步通知，由适配器验签
                        /remote-auth/:provider   上游同步调用的实时授权接口，由适配器验签
@@ -40,10 +151,12 @@ src/
    - 金额：平台内部用最小货币单位的整数，在适配器里转换成上游需要的格式
    - 错误统一抛 `ProviderError`，并正确设置 `retryable`：网络错误、429、5xx 为 `true`
    - `parseWebhook`：验签失败抛 `WebhookVerificationError`，成功则返回 `NormalizedEvent`
-2. 在 `src/app.ts` 的 `buildProviders` 里注册这个渠道，在 `src/config.ts` 里加上对应的配置项。
+2. 在 `src/app.ts` 的 `buildProviders` 里注册这个渠道，在 `src/config.ts` 里加上对应的配置项；如果希望在后台新增，在 `src/services/channels.ts` 里加上该类型的配置 schema 和构造逻辑。
 3. 在上游后台配置 Webhook 地址：`https://<host>/webhooks/<name>`。
 
 每条持卡人和卡记录都保存了自己所属的 `provider`，新旧渠道可以同时运行。
+
+渠道有两种来源：`.env` 配置（启动时注册，配置只读）和后台新增（配置用 `APP_SECRET` 加密存入 `channels` 表，重启后自动加载，同名时 `.env` 优先）。停用渠道只影响新开持卡人和新卡，已有卡的 Webhook、远程授权和卡片操作照常处理。
 
 ## 资金模型
 
@@ -80,6 +193,23 @@ PREFUNDED 卡的交易事件只做记录，用于展示交易明细，钱在销�
 
 需要人工处理的交易可以用 `GET /v1/transactions/review` 查看。
 
+## Airwallex Webhook
+
+在 Airwallex 后台（Developer → Webhooks）添加 `https://<host>/webhooks/airwallex`，把生成的 secret 填到 `AIRWALLEX_WEBHOOK_SECRET`，并放行 Airwallex 的 Webhook IP（生产和沙箱各有一组，见官方文档 webhook-ip-addresses）。验签方式：`hex(HMAC-SHA256(secret, x-timestamp + 原始 body))` 对比 `x-signature`，`x-timestamp` 是毫秒时间戳，超出 5 分钟拒绝。
+
+建议订阅的 Issuing 事件及处理方式：
+
+| 事件 | 处理 |
+| --- | --- |
+| `issuing.cardholder.incomplete / pending / ready / disabled / deleted` | 更新持卡人状态（实名升级结果也从这里来） |
+| `issuing.card.pending / failed / active / inactive / blocked / lost / stolen / closed / expired`、`issuing.card.modified` | 更新卡片状态；注销、过期等终态不会被晚到的事件改回去，进入终态时退回卡内余额 |
+| `issuing.reissue.succeeded` | 卡片续期（卡 ID 不变，有效期 / CVV 变化），更新掩码卡号 |
+| `issuing.card_transaction_event.success / failed / enriched` | 按交易事件记账（主路径） |
+| `issuing.card_transaction.*`、`issuing.card_transaction_lifecycle.*`、`issuing.transaction.succeeded / failed`（旧版） | 视为"这张卡有交易变动"，调 API 拉取最近 30 天的交易事件再记账（幂等，可与上面同时订阅） |
+| `issuing.card.low_remaining_transaction_limit`、`issuing.transaction_dispute.*` | 只存档，暂不处理 |
+
+Airwallex 至少投递一次、不保证顺序、失败会在约 3 天内指数退避重试：本平台按事件 `id` 去重，处理失败返回 5xx 让它重投。
+
 ## 幂等与可靠性
 
 - 开卡：客户端传入 `idempotencyKey`。如果上游超时，平台返回 503，资金保持冻结；客户端用同一个 key 重试时会继续上一次的开卡流程，不会重复开卡。发给上游的 `request_id` 用的是平台自己的卡 ID，每次重试都相同。
@@ -93,9 +223,20 @@ PREFUNDED 卡的交易事件只做记录，用于展示交易明细，钱在销�
 - [x] Webhook 签名已和文档核对：HMAC-SHA256(secret, x-timestamp + body)，hex 编码，x-timestamp 单位为毫秒
 - [ ] 实时授权：在 Airwallex 配置 `remote_auth.url = https://<host>/remote-auth/airwallex`、`version = 2`，以及 **`default_action = DECLINED`**（Airwallex 默认是 AUTHORIZED，即超时或出错时放行）
 - [ ] 在沙箱确认这些文档没写清楚的地方：`card_transaction_event` Webhook 的 payload 结构（目前假设是 `data.object` 或 `data`）、金额的正负号约定、退款的事件形态、实时授权请求是否会重试或重复
-- [ ] 在沙箱里实测这些文档写得不一致的地方：DELEGATE 类型是否必须传 `individual`、更新持卡人时哪些字段必填
+- [x] DELEGATE 持卡人只传 `email`、`mobile_number`（已按 Issuing 指南修正）
+- [ ] 在沙箱实测：DELEGATE 升级 INDIVIDUAL 时更新接口必填哪些字段、`issuing.cardholder.*` Webhook 是否带 `type`、`type` 字段何时变化
+- [ ] 确认 Airwallex 是否要求上传证件照片；需要的话在适配器里接文件上传接口，把平台保存的照片转过去
+- [ ] 证件照片的保留期限和删除策略（按当地法规），以及审核员的权限划分（目前所有管理员都能审核）
 - [ ] 实时授权接口的部署：必须和上游网络延迟低（同区域部署），并监控耗时（日志里有 `ms` 字段）
 - [ ] 定时对账任务：定期对活跃卡调用 sync-transactions；对透支用户做催收或冻卡处理
-- [ ] PCI：`/v1/cards/:id/sensitive` 返回完整卡号和 CVV，优先改用上游提供的安全展示组件
-- [ ] 终端用户鉴权（目前只有一个平台级 API key）、充值入口（目前 `deposits` 接口仅供测试使用）、对账任务（定期拉取上游状态，补上漏掉的 Webhook）
+- [x] PCI：查看卡号改为 Airwallex 安全 iframe（默认），平台不经手卡号
+- [ ] 找 Airwallex 开通 PAN delegation，并在沙箱实测 iframe：沙箱是否用同一个 iframe 域名、`rules` 样式效果、移动端显示
+- [ ] 在 Airwallex 账户开启自动换汇（auto-conversion），否则余额币种不足的外币交易会被直接拒绝
+- [x] 用户端：登录限流、邮箱验证、找回密码、查看卡号前二次验证（邮箱验证码 / TOTP）
+- [ ] 正式环境：设置 `COOKIE_SECURE=true`、`APP_SECRET`（不要用默认派生值）、`PUBLIC_BASE_URL`、SMTP（后台或 `SMTP_URL`）；限流改用 Redis（多实例）
+- [ ] 后台：目前只有一个 admin 角色，正式运营建议拆分权限（客服只读 / 财务调账 / 风控），并要求管理员必须绑定 TOTP
+- [ ] 和 Airwallex 确认开卡时指定 BIN 的字段与开通流程（当前按 `program.bin` 传递）
+- [x] 充值入口：BEpusdt 支付网关
+- [ ] 用真实 BEpusdt 实例联调一次（回调字段和签名按其源码实现，文档与源码有出入）；BEpusdt 没有订单查询接口，漏掉的回调目前靠人工确认
+- [ ] 对账任务：定期拉取发卡渠道状态，补上漏掉的 Webhook
 - [ ] 生产环境数据库改用 Postgres（数据库访问都集中在 services 里）

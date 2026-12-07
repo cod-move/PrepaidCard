@@ -1,12 +1,15 @@
 // In-memory provider for local development and tests. Behaves like a well-mannered upstream:
 // idempotent card creation, status transitions, remaining limits that never move.
 
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { CardStatus, CardholderStatus, TransactionEvent } from '../../domain/types.ts';
 import {
   ProviderError,
   WebhookVerificationError,
   type AuthorizationDecision,
+  type CardDetailsFrame,
   type AuthorizationRequest,
   type CardIssuingProvider,
   type ListTransactionEventsParams,
@@ -29,13 +32,24 @@ interface MockCard extends ProviderCard {
 }
 
 export interface MockAdapterOptions {
+  /** Channel name (default 'mock'); several mock channels can run side by side. */
+  name?: string;
   /** Status new cardholders start in. READY lets you issue cards immediately. */
   initialCardholderStatus?: CardholderStatus;
   webhookSecret?: string;
+  /** Local dev: keep issuer state (cardholders, cards, spend) in this JSON file so it survives restarts. */
+  persistPath?: string;
+  /**
+   * Local dev: imitate an upstream-hosted secure iframe (served by this app at /dev/mock-pci.html),
+   * so the web app's iframe flow can be exercised without Airwallex.
+   */
+  secureFrame?: boolean;
 }
 
+const FRAME_TOKEN_TTL_MS = 60_000;
+
 export class MockAdapter implements CardIssuingProvider {
-  readonly name: string = 'mock';
+  readonly name: string;
   readonly cardholders = new Map<string, ProviderCardholder>();
   readonly cards = new Map<string, MockCard>();
   private readonly byIdempotencyKey = new Map<string, string>();
@@ -44,10 +58,33 @@ export class MockAdapter implements CardIssuingProvider {
   failNextCreateCard = 0;
   /** Transaction events "seen by the network", served by listTransactionEvents. */
   readonly transactionEvents: TransactionEvent[] = [];
+  /** Amount spent per card, so remaining limits move like a real issuer's. */
+  readonly spent = new Map<string, number>();
   readonly remoteAuth: RemoteAuthHandler;
+  readonly supportsSingleUse = true;
+  readonly createCardDetailsFrame?: (id: string, opts: { lang?: string }) => Promise<CardDetailsFrame>;
+  readonly frameOrigins?: readonly string[];
+  private readonly frameTokens = new Map<string, { cardId: string; expiresAt: number }>();
 
   constructor(opts: MockAdapterOptions = {}) {
     this.opts = opts;
+    this.name = opts.name ?? 'mock';
+    this.load();
+    if (opts.secureFrame) {
+      this.frameOrigins = ["'self'"];
+      this.createCardDetailsFrame = async (id) => {
+        this.mustCard(id);
+        const token = randomBytes(24).toString('base64url');
+        const expiresAt = Date.now() + FRAME_TOKEN_TTL_MS;
+        this.frameTokens.set(token, { cardId: id, expiresAt });
+        const hash = encodeURIComponent(JSON.stringify({ token }));
+        return {
+          url: `/dev/mock-pci.html?card=${encodeURIComponent(id)}#${hash}`,
+          messagePrefix: `${id}:details:`,
+          expiresAt: new Date(expiresAt).toISOString(),
+        };
+      };
+    }
     const secret = opts.webhookSecret;
     // Mock remote auth wire format: body = { requestId, providerCardId, providerTransactionId?, type?,
     // amount, currency, merchant? }, authenticated by x-mock-secret when a secret is configured.
@@ -77,10 +114,12 @@ export class MockAdapter implements CardIssuingProvider {
     };
   }
 
-  async createCardholder(_input: CreateCardholderInput): Promise<ProviderCardholder> {
-    const status = this.opts.initialCardholderStatus ?? 'READY';
-    const ch: ProviderCardholder = { providerId: `mock_ch_${randomUUID()}`, status, rawStatus: status };
+  async createCardholder(input: CreateCardholderInput): Promise<ProviderCardholder> {
+    // A DELEGATE needs no identity check, so it is usable at once.
+    const status = input.type === 'DELEGATE' ? 'READY' : (this.opts.initialCardholderStatus ?? 'READY');
+    const ch: ProviderCardholder = { providerId: `mock_ch_${randomUUID()}`, status, rawStatus: status, type: input.type };
     this.cardholders.set(ch.providerId, ch);
+    this.save();
     return { ...ch };
   }
 
@@ -88,8 +127,14 @@ export class MockAdapter implements CardIssuingProvider {
     return { ...this.mustCardholder(id) };
   }
 
-  async updateCardholder(id: string, _input: UpdateCardholderInput): Promise<ProviderCardholder> {
-    return { ...this.mustCardholder(id) };
+  async updateCardholder(id: string, input: UpdateCardholderInput): Promise<ProviderCardholder> {
+    const ch = this.mustCardholder(id);
+    // Upgrades are approved at once here (Airwallex: "generally near instantaneous").
+    if (input.type === 'INDIVIDUAL' && ch.type !== 'INDIVIDUAL') {
+      ch.type = 'INDIVIDUAL';
+      this.save();
+    }
+    return { ...ch };
   }
 
   async createCard(input: CreateCardInput): Promise<ProviderCard> {
@@ -104,18 +149,21 @@ export class MockAdapter implements CardIssuingProvider {
     if (holder.status !== 'READY') {
       throw new ProviderError({ provider: this.name, message: 'Cardholder not READY', httpStatus: 400, code: 'invalid_argument', retryable: false });
     }
-    const pan = `4000${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`;
+    // Honour the requested BIN like a real issuer would; brand follows the first digit.
+    const prefix = input.bin ?? '4000';
+    const pan = `${prefix}${String(Math.floor(Math.random() * 1e16)).padStart(16, '0')}`.slice(0, 16);
     const card: MockCard = {
       providerId: `mock_card_${randomUUID()}`,
       status: 'ACTIVE',
       rawStatus: 'ACTIVE',
       maskedPan: `${pan.slice(0, 6)}******${pan.slice(-4)}`,
-      brand: 'VISA',
+      brand: pan.startsWith('5') ? 'MASTERCARD' : 'VISA',
       input,
       pan,
     };
     this.cards.set(card.providerId, card);
     this.byIdempotencyKey.set(input.idempotencyKey, card.providerId);
+    this.save();
     return this.view(card);
   }
 
@@ -133,17 +181,34 @@ export class MockAdapter implements CardIssuingProvider {
       card.rawStatus = input.status;
     }
     if (input.controls) card.input = { ...card.input, controls: input.controls };
+    this.save();
     return this.view(card);
   }
 
   async getSensitiveDetails(id: string): Promise<SensitiveCardDetails> {
-    const card = this.mustCard(id);
+    return this.details(this.mustCard(id));
+  }
+
+  /** Mock secure iframe backend: one-use, one-minute token → card details. */
+  redeemFrameToken(token: string, cardId: string): SensitiveCardDetails | undefined {
+    const t = this.frameTokens.get(token);
+    this.frameTokens.delete(token);
+    for (const [k, v] of this.frameTokens) if (v.expiresAt < Date.now()) this.frameTokens.delete(k);
+    if (!t || t.cardId !== cardId || t.expiresAt < Date.now() || !this.cards.has(cardId)) return undefined;
+    return this.details(this.mustCard(cardId));
+  }
+
+  private details(card: MockCard): SensitiveCardDetails {
     return { pan: card.pan, cvv: '123', expiryMonth: 12, expiryYear: new Date().getFullYear() + 3, nameOnCard: 'MOCK CARDHOLDER' };
   }
 
   async getRemainingLimits(id: string): Promise<ProviderRemainingLimits> {
     const { controls } = this.mustCard(id).input;
-    return { currency: controls.currency, limits: controls.limits.map((l) => ({ ...l, remaining: l.amount })) };
+    const spent = this.spent.get(id) ?? 0;
+    return {
+      currency: controls.currency,
+      limits: controls.limits.map((l) => ({ ...l, remaining: l.interval === 'ALL_TIME' ? Math.max(0, l.amount - spent) : l.amount })),
+    };
   }
 
   async listTransactionEvents(params: ListTransactionEventsParams): Promise<{ items: TransactionEvent[]; nextCursor?: string }> {
@@ -171,6 +236,12 @@ export class MockAdapter implements CardIssuingProvider {
       const event = (body as unknown as { event: TransactionEvent }).event;
       return { kind: 'card.transaction_event', eventId: body.id, event, raw: body };
     }
+    if (body.type === 'card.reissued' || body.type === 'card.activity') {
+      const b = body as unknown as { maskedPan?: string };
+      return body.type === 'card.reissued'
+        ? { kind: 'card.reissued', eventId: body.id, providerCardId: body.providerId, maskedPan: b.maskedPan, raw: body }
+        : { kind: 'card.activity', eventId: body.id, providerCardId: body.providerId, type: body.type, raw: body };
+    }
     if (body.type === 'card.status') {
       return { kind: 'card.status', eventId: body.id, providerCardId: body.providerId, status: body.status as CardStatus, raw: body };
     }
@@ -178,10 +249,41 @@ export class MockAdapter implements CardIssuingProvider {
   }
 
   // ---- test helpers ----
+  recordSpend(providerCardId: string, amount: number): void {
+    this.spent.set(providerCardId, (this.spent.get(providerCardId) ?? 0) + amount);
+    this.save();
+  }
+
   setCardholderStatus(id: string, status: CardholderStatus): void {
     const ch = this.mustCardholder(id);
     ch.status = status;
     ch.rawStatus = status;
+    this.save();
+  }
+
+  private load(): void {
+    const p = this.opts.persistPath;
+    if (!p || !existsSync(p)) return;
+    const data = JSON.parse(readFileSync(p, 'utf8')) as {
+      cardholders: ProviderCardholder[]; cards: MockCard[]; spent: Array<[string, number]>; events?: TransactionEvent[];
+    };
+    for (const ch of data.cardholders) this.cardholders.set(ch.providerId, ch);
+    for (const c of data.cards) {
+      this.cards.set(c.providerId, c);
+      this.byIdempotencyKey.set(c.input.idempotencyKey, c.providerId);
+    }
+    for (const [k, v] of data.spent) this.spent.set(k, v);
+    this.transactionEvents.push(...(data.events ?? []));
+  }
+
+  /** Persists issuer state (dev only). Also called by DevTools after simulating network events. */
+  save(): void {
+    const p = this.opts.persistPath;
+    if (!p) return;
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify({
+      cardholders: [...this.cardholders.values()], cards: [...this.cards.values()], spent: [...this.spent], events: this.transactionEvents,
+    }));
   }
 
   private view(c: MockCard): ProviderCard {

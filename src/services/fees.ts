@@ -50,6 +50,8 @@ export interface CardProduct {
   /** Regular cards, single-use cards, or both. */
   cardTypes: ProductCardTypes;
   limits: ProductLimits;
+  /** Only users whose real-name verification is approved may open this product. */
+  requireKyc: boolean;
   createdAt: string;
 }
 
@@ -73,6 +75,7 @@ interface ProductRow {
   sort_order: number;
   card_types: string | null;
   limits_json: string | null;
+  require_kyc: number;
   created_at: string;
 }
 
@@ -84,6 +87,7 @@ const toProduct = (r: ProductRow): CardProduct => ({
   id: r.id, name: r.name, description: r.description, bin: r.bin, provider: r.provider ?? null, enabled: Boolean(r.enabled), sortOrder: Number(r.sort_order),
   cardTypes: (CARD_TYPES as readonly string[]).includes(r.card_types ?? '') ? (r.card_types as ProductCardTypes) : 'ALL',
   limits: r.limits_json ? (JSON.parse(r.limits_json) as ProductLimits) : {},
+  requireKyc: Boolean(r.require_kyc),
   createdAt: r.created_at,
 });
 
@@ -136,10 +140,10 @@ export class FeeService {
     return toProduct(row);
   }
 
-  /** cardTypes / limits left undefined keep the current value on update (ALL / none on create). */
+  /** cardTypes / limits / requireKyc left undefined keep the current value on update (ALL / none / false on create). */
   saveProduct(input: {
     id?: string; name: string; description?: string | null; bin?: string | null; provider?: string | null; enabled?: boolean; sortOrder?: number;
-    cardTypes?: ProductCardTypes; limits?: ProductLimits;
+    cardTypes?: ProductCardTypes; limits?: ProductLimits; requireKyc?: boolean;
   }): CardProduct {
     if (input.bin && !/^\d{6}(\d{2})?$/.test(input.bin)) throw new AppError(400, 'invalid_bin', 'BIN 必须是 6 位或 8 位数字');
     if (input.cardTypes && !CARD_TYPES.includes(input.cardTypes)) throw new AppError(400, 'invalid_card_types', '卡类型无效');
@@ -150,19 +154,20 @@ export class FeeService {
     const cardTypes = input.cardTypes ?? cur?.cardTypes ?? 'ALL';
     const limits = input.limits ?? cur?.limits ?? {};
     const limitsJson = Object.keys(limits).length ? JSON.stringify(limits) : null;
+    const requireKyc = (input.requireKyc ?? cur?.requireKyc ?? false) ? 1 : 0;
     if (cur) {
       this.db
-        .prepare('UPDATE card_products SET name = ?, description = ?, bin = ?, provider = ?, enabled = ?, sort_order = ?, card_types = ?, limits_json = ?, updated_at = ? WHERE id = ?')
-        .run(input.name, input.description ?? null, input.bin || null, input.provider ?? null, input.enabled === false ? 0 : 1, input.sortOrder ?? 0, cardTypes, limitsJson, now, cur.id);
+        .prepare('UPDATE card_products SET name = ?, description = ?, bin = ?, provider = ?, enabled = ?, sort_order = ?, card_types = ?, limits_json = ?, require_kyc = ?, updated_at = ? WHERE id = ?')
+        .run(input.name, input.description ?? null, input.bin || null, input.provider ?? null, input.enabled === false ? 0 : 1, input.sortOrder ?? 0, cardTypes, limitsJson, requireKyc, now, cur.id);
       return this.getProduct(cur.id);
     }
     const id = randomUUID();
     this.db
       .prepare(
-        `INSERT INTO card_products (id, name, description, bin, provider, enabled, sort_order, card_types, limits_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO card_products (id, name, description, bin, provider, enabled, sort_order, card_types, limits_json, require_kyc, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, input.description ?? null, input.bin || null, input.provider ?? null, input.enabled === false ? 0 : 1, input.sortOrder ?? 0, cardTypes, limitsJson, now, now);
+      .run(id, input.name, input.description ?? null, input.bin || null, input.provider ?? null, input.enabled === false ? 0 : 1, input.sortOrder ?? 0, cardTypes, limitsJson, requireKyc, now, now);
     return this.getProduct(id);
   }
 
@@ -311,7 +316,7 @@ export class FeeService {
     const products = this.listProducts({ enabledOnly: true })
       .filter(available)
       .map((p) => ({
-        id: p.id, name: p.name, description: p.description, bin: p.bin, provider: p.provider, sortOrder: p.sortOrder, cardTypes: p.cardTypes,
+        id: p.id, name: p.name, description: p.description, bin: p.bin, provider: p.provider, sortOrder: p.sortOrder, cardTypes: p.cardTypes, requireKyc: p.requireKyc,
         issueFee: this.issueFee(userId, p.id, currency),
         singleUseIssueFee: this.issueFee(userId, p.id, currency, true),
         fxBps: this.resolve('FX', { userId, productId: p.id, currency: '___' })?.rateBps ?? 0,

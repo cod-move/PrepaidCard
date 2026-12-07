@@ -647,6 +647,27 @@ function productFeePill(p, cur) {
   if (p.singleUse && p.regular && p.singleUseIssueFee !== p.issueFee) return html`<span class="pill">${issueFeeText(p, p.issueFee, p.singleUseIssueFee, cur)}</span>`;
   return html`<span class="pill ${fee ? '' : 'ok'}">${fee ? money(fee, cur) : '免费开卡'}</span>`;
 }
+/** Modal shown when a product needs approved real-name verification the user doesn't have yet. */
+function kycRequiredDialog(productName, closeIssue) {
+  const k = state.me.kyc;
+  const pending = k.status === 'PENDING';
+  openSheet({
+    title: '需要实名认证',
+    submitLabel: pending ? '知道了' : k.status === 'REJECTED' ? '重新提交实名' : '去实名认证',
+    body: html`<div class="form">
+      <div class="banner info small">${raw(icons.shield)}<div class="grow">「${productName}」需要完成实名认证后才能开卡。</div></div>
+      <p class="small muted">${pending
+        ? `你的实名资料已于 ${fmtDate(k.submittedAt)} 提交，正在审核中，通过后即可开这个产品的卡。现在也可以先选择其它卡产品。`
+        : k.status === 'REJECTED' ? `上次实名未通过：${k.rejectReason ?? ''}。请重新提交资料，审核通过后即可开卡。`
+          : '提交身份资料后由平台审核，通常 1 个工作日内完成。也可以先选择其它卡产品。'}</p></div>`,
+    onSubmit: async () => {
+      if (pending) return;
+      closeIssue?.();
+      openKycSheet();
+    },
+  });
+}
+
 /** Modal shown when the wallet can't cover a new card; offers a top-up for the difference. */
 function insufficientFundsDialog({ currency, need, fee, cardAmount, onDeposit }) {
   const available = walletBalance(currency).available;
@@ -760,7 +781,7 @@ function openIssueSheet() {
         } else {
           box.innerHTML = String(html`${pricing.products.map((p, i) => html`<label class="product">
             <input type="radio" name="productId" value="${p.id}" ${(prev ? prev === p.id : i === 0) ? 'checked' : ''}>
-            <div class="product-body"><div class="row between"><b>${p.name}</b>${productFeePill(p, cur)}</div>
+            <div class="product-body"><div class="row between"><b>${p.name}${p.requireKyc ? html` <span class="pill info">需实名</span>` : ''}</b>${productFeePill(p, cur)}</div>
               <div class="small muted">${p.description ?? ''}${p.bin ? ` · BIN ${p.bin}` : ''}${p.fxBps ? ` · 换汇费 ${bps(p.fxBps)}` : ' · 免换汇费'}</div></div></label>`)}`);
         }
         renderFees();
@@ -792,6 +813,11 @@ function openIssueSheet() {
       if (fundingMode === 'PREFUNDED' && !amount) throw new Error('请填写卡内额度');
       if (fundingMode === 'WALLET' && !perTransactionLimit) throw new Error('钱包扣款模式需要设置单笔限额');
       const product = pricing?.products.find((p) => p.id === form.productId?.value);
+      const kycBlock = () => {
+        kycRequiredDialog(product?.name ?? '该卡产品', () => dlg.close());
+        return new Error('');
+      };
+      if (product?.requireKyc && state.me.kyc.status !== 'APPROVED') throw kycBlock();
       const kind = form.singleUse.checked ? 'singleUse' : 'regular';
       if (full(kind)) throw new Error(`${kind === 'singleUse' ? '一次性卡' : '普通卡'}已达上限（${quota[kind].max} 张），请先注销不用的卡`);
       const range = (product ?? pricing?.defaults)?.ranges[kind];
@@ -814,6 +840,7 @@ function openIssueSheet() {
           singleUse: su || undefined, nickname: form.nickname.value.trim() || undefined,
         });
       } catch (e) {
+        if (e.code === 'kyc_required') { await loadMe(); throw kycBlock(); }
         if (e.code !== 'insufficient_funds') throw e;
         await loadMe(); // balance changed elsewhere: show the current figure
         throw shortfall();

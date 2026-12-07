@@ -363,6 +363,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE deposit_orders ADD COLUMN fee INTEGER;                -- NULL = legacy order: fee computed when credited
   `,
+  // v11: products that only users with approved real-name verification may open
+  `
+  ALTER TABLE card_products ADD COLUMN require_kyc INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export type Db = DatabaseSync;

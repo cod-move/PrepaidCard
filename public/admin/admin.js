@@ -704,7 +704,7 @@ async function pricingPage(root, _p, stale) {
         <td>${channelCell(p)}</td><td class="mono">${p.bin ?? '渠道默认'}</td><td class="small">${cardTypesCell(p)}</td>
         <td class="num small">${issueCell(p)}</td>
         <td class="num">${p.fees.fxRateBps !== null ? bps(p.fees.fxRateBps) : html`<span class="muted">默认 ${defaultFx ? bps(defaultFx.rateBps) : '免费'}</span>`}</td>
-        <td>${p.enabled ? pill(['上架', 'ok']) : pill(['下架', ''])}</td><td class="num">${p.sortOrder}</td>
+        <td>${p.enabled ? pill(['上架', 'ok']) : pill(['下架', ''])}${p.requireKyc ? html` ${pill(['需实名', 'info'])}` : ''}</td><td class="num">${p.sortOrder}</td>
         <td class="num"><button class="btn ghost sm" data-edit-product="${p.id}">编辑</button></td></tr>`), '尚未配置卡产品：开卡将使用默认渠道和渠道默认 BIN')}</div>
     ${['ISSUE', 'ISSUE_SINGLE_USE', 'DEPOSIT', 'FX'].map((k) => html`
       <div class="section-title"><h2>${KIND[k]}</h2><button class="btn sm" data-new-rule="${k}">${raw(icons.plus)}添加</button></div>
@@ -794,6 +794,7 @@ function openProductSheet(p, channels, defaults) {
       <label class="field narrow-field"><span>换汇费（%）</span><input class="input" name="fxRate" inputmode="decimal" value="${fee.fxRateBps !== null ? fee.fxRateBps / 100 : ''}" placeholder="默认"></label>
       <p class="small muted">一次性卡开卡费留空时，依次使用：平台默认一次性卡开卡费 → 本产品开卡费 → 平台默认开卡费。</p>
       <label class="check"><input type="checkbox" name="enabled" ${p?.enabled === false ? '' : 'checked'}> 上架（用户可选择）</label>
+      <label class="check"><input type="checkbox" name="requireKyc" ${p?.requireKyc ? 'checked' : ''}> 需要实名认证才能开卡（实名审核通过后才能开这个产品的卡）</label>
       <p class="small muted">BIN 需先在发卡渠道开通，否则开卡会被渠道拒绝。按商户币种的换汇费可在下方"换汇费"规则里针对该产品添加。</p></div>`,
     onOpen(dlg) {
       const form = $('form', dlg);
@@ -829,7 +830,7 @@ function openProductSheet(p, channels, defaults) {
       const body = {
         name: form.name.value.trim(), provider: form.provider.value, bin: form.bin.value.trim() || null,
         description: form.description.value.trim() || null, sortOrder: Number(form.sortOrder.value) || 0, enabled: form.enabled.checked,
-        cardTypes, limits,
+        cardTypes, limits, requireKyc: form.requireKyc.checked,
         fees: {
           issueFee: issueAmount === null ? null : { currency: form.feeCurrency.value, amount: issueAmount },
           singleUseIssueFee: suAmount === null ? null : { currency: form.feeCurrency.value, amount: suAmount },

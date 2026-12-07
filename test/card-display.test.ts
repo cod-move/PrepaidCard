@@ -132,6 +132,34 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(personalizedOf(first.id), false, 'existing cards keep their form');
   });
 
+  it('products can require approved real-name verification', async () => {
+    const strict = services.fees.saveProduct({ name: '实名卡', provider: 'mock', requireKyc: true });
+    const open = services.fees.saveProduct({ name: '普通卡', provider: 'mock' });
+    assert.equal(strict.requireKyc, true);
+    assert.equal(open.requireKyc, false);
+    // Editing without the field keeps it.
+    assert.equal(services.fees.saveProduct({ id: strict.id, name: '实名卡 2', provider: 'mock' }).requireKyc, true);
+
+    const { c } = await signedUp();
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const pricing = (await c('GET', '/pricing?currency=USD')).json();
+    assert.equal(pricing.products.find((p: { id: string }) => p.id === strict.id).requireKyc, true);
+    const issue = (productId: string) => c('POST', '/cards', { currency: 'USD', amount: 1_000, productId });
+    const denied = await issue(strict.id);
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().error.code, 'kyc_required');
+    assert.equal((await issue(open.id)).statusCode, 201, 'other products stay open');
+
+    // Pending review is not enough.
+    assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
+    assert.equal((await issue(strict.id)).json().error.code, 'kyc_required');
+
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    assert.equal((await a('POST', `/admin/api/kyc/${id}/approve`)).statusCode, 200);
+    assert.equal((await issue(strict.id)).statusCode, 201);
+  });
+
   it('verified before any card: the first cardholder is created INDIVIDUAL from the platform identity', async () => {
     const { c } = await signedUp();
     await c('POST', '/kyc', kycBody({ identification: { type: 'PASSPORT', number: 'E7654321', country: 'US', expiryDate: '2099-01-01' }, documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'SELFIE', data: JPEG }] }));

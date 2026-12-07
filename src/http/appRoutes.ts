@@ -246,6 +246,9 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     // The product decides the channel. No KYC needed to start: a cardholder is created on that
     // channel on first issue (real-name if the user passed platform KYC, else non-personalized).
     const product = s.cards.resolveProduct(body.productId);
+    if (product?.requireKyc && s.kyc.state(user.id).status !== 'APPROVED') {
+      throw new AppError(403, 'kyc_required', `「${product.name}」需要完成实名认证后才能开卡`);
+    }
     const ch = await s.cardholders.ensureForUser(user.id, user.email, s.cards.channelOf(product));
     const card = await s.cards.issue(user.id, { ...body, productId: product?.id, cardholderId: ch.id, createdBy: user.email });
     return reply.status(201).send(card);

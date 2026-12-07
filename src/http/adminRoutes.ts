@@ -38,6 +38,8 @@ const productBody = z.object({
   sortOrder: z.number().int().min(0).max(9999).default(0),
   /** Regular cards, single-use cards, or both; omitted on update = unchanged. */
   cardTypes: z.enum(CARD_TYPES).optional(),
+  /** Only users with approved real-name verification may open it; omitted on update = unchanged. */
+  requireKyc: z.boolean().optional(),
   /** Product's own amount ranges (minor units); a missing kind uses the platform default. Omitted = unchanged. */
   limits: z.object({ regular: amountRangeSchema.optional(), singleUse: amountRangeSchema.optional() }).optional(),
   /** Product's own fees; omit a field to leave it, null to fall back to the platform default. */

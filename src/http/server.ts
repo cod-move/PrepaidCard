@@ -9,6 +9,7 @@ import { MockAdapter } from '../providers/mock/adapter.ts';
 import { ProviderError, WebhookVerificationError } from '../providers/types.ts';
 import { registerAdminRoutes } from './adminRoutes.ts';
 import { registerAppRoutes, type WebAppOptions } from './appRoutes.ts';
+import { registerVersionedAssets } from './assets.ts';
 import { registerApiRoutes, registerRemoteAuthRoutes, registerWebhookRoutes } from './routes.ts';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../../public/', import.meta.url));
@@ -122,6 +123,8 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     app.addHook('onSend', async (req, reply, payload) => {
       const h = req.url.startsWith('/dev/mock-pci') ? mockFrameHeaders : headersNow();
       for (const [k, v] of Object.entries(h)) if (!reply.hasHeader(k)) reply.header(k, v);
+      // Unversioned static files: revalidate every time (versioned ones and APIs set their own).
+      if (!reply.hasHeader('cache-control')) reply.header('Cache-Control', 'no-cache');
       return payload;
     });
     if (web.devTools) {
@@ -137,7 +140,11 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     }
     app.register(async (scope) => registerAppRoutes(scope, services, web), { prefix: '/app/api' });
     app.register(async (scope) => registerAdminRoutes(scope, services), { prefix: '/admin/api' });
-    app.register(fastifyStatic, { root: PUBLIC_DIR, prefix: '/', index: ['index.html'], cacheControl: false });
+    // Pages and /v/<hash>/… (cache-busted scripts); everything else below is revalidated on every load.
+    registerVersionedAssets(app, PUBLIC_DIR);
+    app.register(fastifyStatic, {
+      root: PUBLIC_DIR, prefix: '/', index: false, cacheControl: false,
+    });
   }
 
   return app;

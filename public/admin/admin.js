@@ -4,7 +4,7 @@
 import {
   $, $$, api, adminApi, html, raw, icons, money, toMinor, fmtDate, toast, openSheet, confirmSheet, withBusy, withStepUp,
   hashRoute, setDevMail, CURRENCIES,
-} from '/assets/lib.js';
+} from '../assets/lib.js';
 
 const state = { me: null };
 const app = document.getElementById('app');

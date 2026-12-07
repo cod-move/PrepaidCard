@@ -139,4 +139,26 @@ describe('static web app', () => {
     assert.match(String(res.headers['content-security-policy']), /script-src 'self'/);
     assert.equal((await app.inject({ method: 'GET', url: '/assets/app.js' })).statusCode, 200);
   });
+
+  it('serves scripts under a content-hash path so releases bypass stale caches', async () => {
+    for (const [page, script] of [['/', 'assets/app.js'], ['/admin/', 'admin/admin.js']] as const) {
+      const res = await app.inject({ method: 'GET', url: page });
+      assert.equal(res.headers['cache-control'], 'no-cache');
+      const v = new RegExp(`src="/v/([0-9a-f]{12})/${script}"`).exec(res.body)?.[1];
+      assert.ok(v, `${page} references a versioned ${script}`);
+      assert.match(res.body, new RegExp(`href="/v/${v}/assets/app.css"`));
+      const js = await app.inject({ method: 'GET', url: `/v/${v}/${script}` });
+      assert.equal(js.statusCode, 200);
+      assert.match(String(js.headers['cache-control']), /immutable/);
+      // Relative module imports resolve under the same prefix.
+      assert.equal((await app.inject({ method: 'GET', url: `/v/${v}/assets/lib.js` })).statusCode, 200);
+      // An outdated version still loads, but is not cached.
+      assert.equal((await app.inject({ method: 'GET', url: `/v/000000000000/${script}` })).headers['cache-control'], 'no-cache');
+    }
+    assert.equal((await app.inject({ method: 'GET', url: '/assets/app.js' })).headers['cache-control'], 'no-cache');
+    for (const bad of ['/v/abc/../src/app.ts', '/v/abc/assets/../../package.json', '/v/abc/index.html', '/v/abc/admin/index.html']) {
+      assert.equal((await app.inject({ method: 'GET', url: bad })).statusCode, 404, bad);
+    }
+    assert.equal((await app.inject({ method: 'GET', url: '/admin' })).headers.location, '/admin/');
+  });
 });

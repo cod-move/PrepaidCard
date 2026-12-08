@@ -4,6 +4,7 @@ import {
   type CardIssuingProvider,
   type CreateCardInput,
   type CreateCardholderInput,
+  type IssuerRequest,
   type ListTransactionEventsParams,
   type NormalizedEvent,
   type ProviderCard,
@@ -67,6 +68,43 @@ const IFRAME_RULES = {
 };
 
 const BASE = '/api/v1/issuing';
+
+/** The parts of an Airwallex RFI (docs: api/risk/request_for_information_rfi) we use. */
+interface AwxRfiQuestion {
+  id: string;
+  key?: string;
+  title?: { en?: string; zh?: string };
+  sources?: Array<{ id?: string; type?: string }>;
+  liveness?: { status?: string; url?: string } | null;
+  answer?: unknown;
+}
+interface AwxRfi {
+  id: string;
+  status: IssuerRequest['status'];
+  active_request?: { expires_at?: string; questions?: AwxRfiQuestion[] } | null;
+}
+
+function rfiConcerns(r: AwxRfi, cardholderId: string): boolean {
+  return (r.active_request?.questions ?? []).some((q) => (q.sources ?? []).some((s) => s.id === cardholderId));
+}
+
+function fromRfi(r: AwxRfi): IssuerRequest {
+  return {
+    id: r.id,
+    status: r.status,
+    ...(r.active_request?.expires_at ? { expiresAt: r.active_request.expires_at } : {}),
+    questions: (r.active_request?.questions ?? []).map((q) => {
+      const key = q.key ?? (q.liveness ? 'LIVENESS' : 'OTHER');
+      return {
+        id: q.id,
+        key,
+        title: q.title?.zh || q.title?.en || key,
+        ...(q.liveness ? { liveness: { status: q.liveness.status ?? 'NOT_STARTED', ...(q.liveness.url ? { url: q.liveness.url } : {}) } } : {}),
+        answered: q.answer != null || ['SUBMITTED', 'SUCCEEDED'].includes(q.liveness?.status ?? ''),
+      };
+    }),
+  };
+}
 
 export class AirwallexAdapter implements CardIssuingProvider {
   readonly name: string;
@@ -162,6 +200,15 @@ export class AirwallexAdapter implements CardIssuingProvider {
     });
     const items = (res.items ?? []).map(fromTransactionEvent);
     return { items, nextCursor: items.length && res.page_after ? res.page_after : undefined };
+  }
+
+  /**
+   * GET /api/v1/rfis (types=CARDHOLDER), matched to the cardholder through questions[].sources[]
+   * (the list cannot filter by source). Liveness-only RFIs resolve on their own once the check is done.
+   */
+  async listCardholderRequests(id: string): Promise<IssuerRequest[]> {
+    const res = await this.client.get<{ items?: AwxRfi[] }>('/api/v1/rfis', { types: 'CARDHOLDER', statuses: 'ACTION_REQUIRED,ANSWERED', page_size: 100 });
+    return (res.items ?? []).filter((r) => rfiConcerns(r, id)).map(fromRfi);
   }
 
   parseWebhook(req: WebhookRequest): NormalizedEvent {

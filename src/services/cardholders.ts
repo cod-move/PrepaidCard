@@ -3,7 +3,7 @@ import type { CardholderStatus, CardholderType } from '../domain/types.ts';
 import { nowIso, type Db } from '../db/database.ts';
 import { conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import type { CardholderIdentity, CreateCardholderInput, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
+import type { CardholderIdentity, CreateCardholderInput, IssuerRequest, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
 import type { KycIdentity } from './kyc.ts';
 import type { UserService } from './users.ts';
 
@@ -51,7 +51,31 @@ const toCardholder = (r: Row): Cardholder => ({
   updatedAt: r.updated_at,
 });
 
+/**
+ * Where the issuer stands on a platform-approved identity (default channel). Platform approval is
+ * only the first step: the issuer runs its own checks and may ask for more (e.g. a liveness check).
+ *   NOT_STARTED      no cardholder on the channel yet
+ *   REVIEW           sent; the issuer is checking it
+ *   ACTION_REQUIRED  the issuer needs something from the user (see requests)
+ *   READY            verified: real-name cards can be issued
+ *   FAILED           the identity could not be sent (see error)
+ *   DISABLED         the issuer disabled the cardholder
+ */
+export interface IssuerVerification {
+  status: 'NOT_STARTED' | 'REVIEW' | 'ACTION_REQUIRED' | 'READY' | 'FAILED' | 'DISABLED';
+  provider: string;
+  /** Open liveness check link, when the issuer asked for one. */
+  liveness?: { url: string; status: string; expiresAt?: string };
+  /** Titles of other open questions (documents etc.), handled by support. */
+  questions?: string[];
+  error?: string;
+}
+
+/** Issuer requests are looked up at most this often per user (the user's pages poll /me). */
+const ISSUER_CACHE_MS = 60_000;
+
 export class CardholderService {
+  private readonly issuerCache = new Map<string, { at: number; value: IssuerVerification }>();
   private readonly db: Db;
   private readonly providers: ProviderRegistry;
   private readonly users: UserService;
@@ -63,6 +87,58 @@ export class CardholderService {
     this.providers = providers;
     this.users = users;
     this.identityOf = identityOf;
+  }
+
+  /** Local view only (no upstream call). */
+  issuerState(userId: string): IssuerVerification {
+    const provider = this.providers.defaultNameOf();
+    const ch = this.active(userId);
+    if (!ch) return { status: 'NOT_STARTED', provider };
+    if (ch.status === 'DISABLED') return { status: 'DISABLED', provider };
+    if (ch.syncError) return { status: 'FAILED', provider, error: ch.syncError };
+    if (ch.type === 'INDIVIDUAL' && ch.status === 'READY') return { status: 'READY', provider };
+    return { status: 'REVIEW', provider };
+  }
+
+  /**
+   * Issuer verification with the cardholder's current status and open requests read from upstream
+   * (cached for a minute unless fresh). Upstream failures fall back to the local view.
+   */
+  async issuerVerification(userId: string, opts: { fresh?: boolean } = {}): Promise<IssuerVerification> {
+    const local = this.issuerState(userId);
+    if (local.status !== 'REVIEW') return local;
+    const hit = this.issuerCache.get(userId);
+    if (!opts.fresh && hit && Date.now() - hit.at < ISSUER_CACHE_MS) return hit.value;
+    const ch = this.active(userId)!;
+    await this.refresh(ch.id).catch(() => undefined);
+    let value = this.issuerState(userId);
+    const provider = this.providers.get(ch.provider);
+    if (value.status === 'REVIEW' && provider.listCardholderRequests) {
+      const requests = await provider.listCardholderRequests(ch.providerCardholderId).catch(() => [] as IssuerRequest[]);
+      value = { ...value, ...fromRequests(requests) };
+    }
+    this.issuerCache.set(userId, { at: Date.now(), value });
+    return value;
+  }
+
+  /**
+   * Right after the platform approves an identity: send it to the default channel so the issuer's own
+   * check starts now, not on the first card (create an INDIVIDUAL cardholder, or upgrade the DELEGATE).
+   * Never throws; returns the error text instead.
+   */
+  async startVerification(userId: string, email: string): Promise<{ cardholder?: Cardholder; error?: string }[]> {
+    this.issuerCache.delete(userId);
+    const identity = this.identityOf(userId);
+    if (!identity) return [];
+    const out: { cardholder?: Cardholder; error?: string }[] = [];
+    if (!this.active(userId)) {
+      try {
+        out.push({ cardholder: await this.create(userId, { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) }) });
+      } catch (err) {
+        out.push({ error: (err instanceof Error ? err.message : String(err)).slice(0, 500) });
+      }
+    }
+    return [...out, ...(await this.syncIdentity(userId))];
   }
 
   /** One live cardholder per (user, provider). KYC data is forwarded upstream and not stored here. */
@@ -197,6 +273,7 @@ export class CardholderService {
 
   /** Called by the webhook pipeline. Returns false when the cardholder is unknown locally. */
   applyStatus(provider: string, providerCardholderId: string, status: CardholderStatus, type?: CardholderType): boolean {
+    this.issuerCache.clear();
     if (type) {
       this.db
         .prepare('UPDATE cardholders SET type = ?, updated_at = ? WHERE provider = ? AND provider_cardholder_id = ?')
@@ -209,11 +286,25 @@ export class CardholderService {
   }
 
   private saveStatus(id: string, upstream: ProviderCardholder): Cardholder {
+    this.issuerCache.delete(this.get(id).userId);
     this.db
       .prepare('UPDATE cardholders SET status = ?, raw_status = ?, type = COALESCE(?, type), updated_at = ? WHERE id = ?')
       .run(upstream.status, upstream.rawStatus, upstream.type ?? null, nowIso(), id);
     return this.get(id);
   }
+}
+
+/** Open issuer requests → verification fields. A pending liveness check comes first. */
+function fromRequests(requests: IssuerRequest[]): Partial<IssuerVerification> {
+  const open = requests.filter((r) => r.status === 'ACTION_REQUIRED');
+  if (!open.length) return {};
+  const questions = open.flatMap((r) => r.questions.filter((q) => !q.answered).map((q) => ({ ...q, expiresAt: r.expiresAt })));
+  const live = questions.find((q) => q.liveness?.url);
+  return {
+    status: 'ACTION_REQUIRED',
+    ...(live ? { liveness: { url: live.liveness!.url!, status: live.liveness!.status, ...(live.expiresAt ? { expiresAt: live.expiresAt } : {}) } } : {}),
+    questions: questions.filter((q) => !q.liveness).map((q) => q.title),
+  };
 }
 
 /** Platform identity → what an upstream cardholder takes (document images stay on the platform). */

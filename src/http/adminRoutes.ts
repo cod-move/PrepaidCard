@@ -172,8 +172,9 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const { id } = idParam.parse(req.params);
     const sub = s.kyc.approve(id, admin(req).id);
     audit(req, 'kyc.approve', { type: 'kyc', id }, { userId: sub.userId });
-    // Push to every channel; per-channel failures are recorded and can be retried.
-    const sync = await s.cardholders.syncIdentity(sub.userId);
+    // Start the issuer's own check now (default channel) and push to every other channel;
+    // per-channel failures are recorded and can be retried.
+    const sync = await s.cardholders.startVerification(sub.userId, s.users.get(sub.userId).email);
     return { submission: sub, sync };
   });
   app.post('/kyc/:id/reject', async (req) => {

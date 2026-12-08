@@ -88,11 +88,17 @@ npm run typecheck
 - 平台工作人员在后台"实名审核"中查看资料和照片，选择**通过**或**驳回**（需填写原因，用户可见，可重新提交）。查看资料、查看每张照片、通过、驳回都写入审计日志。
 - **审核通过后同步到所有渠道**：
   - 已有 DELEGATE 持卡人的渠道：调用渠道的更新接口升级为 INDIVIDUAL。Airwallex 在自己审核通过前仍按 DELEGATE 处理，通过后 `type` 变为 INDIVIDUAL（通过 `issuing.cardholder.*` Webhook 或"刷新状态"同步）；
-  - 还没有持卡人的渠道（包括以后新接入的渠道）：首次开卡时直接用平台已审核的身份创建 INDIVIDUAL 持卡人，用户不用再提交一次；
+  - 默认渠道还没有持卡人：审核通过时立即用平台已审核的身份创建 INDIVIDUAL 持卡人，让发卡机构马上开始自己的核验，而不是等到首次开卡；
+  - 其它还没有持卡人的渠道（包括以后新接入的渠道）：首次开卡时直接用平台已审核的身份创建 INDIVIDUAL 持卡人，用户不用再提交一次；
   - 某个渠道同步失败不影响审核结果，错误记在该持卡人上（后台显示"同步失败"），可在用户详情点"同步实名到渠道"重试。
   - 资料本身有误导致渠道拒绝（如 Airwallex 报邮编格式不对）时，管理员可在实名详情里**撤销实名**（需二次验证，填写原因，用户可见，写入审计日志）。撤销后状态为 `REVOKED`，用户按原因修改后重新提交，再走一次审核；撤销期间用户开的是不记名卡，已开的卡不受影响，渠道上已经升级成功的持卡人也保持原样。
   - **州/省**：Airwallex 校验 `address.state` 必须是标准代码（如美国 `CA`、澳大利亚 `NSW`、加拿大 `ON`）。实名表单对美国、加拿大、澳大利亚按国家给出下拉选择，提交时存为代码（服务端也接受英文 / 中文名称并转成代码）；其它国家（中国香港、新加坡、英国等）不填也不发送州/省。已通过的旧资料如果填的是英文或中文州名，同步时会自动转成代码；转不出来的仍需撤销实名让用户重新提交。
 - 实名后**新开的卡一律为实名卡**（INDIVIDUAL 持卡人，`is_personalized=true`），之前开的不记名卡保持不变。开卡时如果该渠道的持卡人还是 DELEGATE：先补做实名同步（之前没同步或同步失败的），再向渠道查询最新状态（不依赖 Webhook）；已升级就开实名卡，渠道还在审核则返回 409 `cardholder_upgrading`（"审核通过后即可开实名卡"），同步失败返回 409 `cardholder_upgrade_failed`，不会再给实名用户开不记名卡。
+- **平台通过 ≠ 实名完成**：平台审核通过后，用户端不直接显示"已实名"，而是按默认渠道发卡机构的核验结果显示（`/me`、`GET /kyc` 返回的 `kyc.issuer`）：
+  - `REVIEW` 发卡机构核验中；`ACTION_REQUIRED` 发卡机构要求补充（活体检测或资料）；`READY` 核验通过，显示"已实名"；`FAILED` 同步失败；`DISABLED` 持卡人被停用。
+  - **活体检测**：Airwallex 需要时会对持卡人发起 RFI（Request for Information），活体链接在 RFI 的 `active_request.questions[].liveness.url` 里，不在创建 / 更新持卡人的返回里，文档也没说会通过 Webhook 推送链接。平台在用户打开页面时调 `GET /api/v1/rfis?types=CARDHOLDER`，按 `questions[].sources[].id` 匹配到该持卡人（同一用户每分钟最多查一次，点"刷新状态"会立即重查）。有活体链接时，用户端显示"请完成活体检测"横幅，可直接打开或复制链接到**带摄像头的手机**上完成；只有活体一项时，完成后 Airwallex 自动处理，无需再提交。
+  - RFI 里的其它问题（证件复印件 `ID_COPY`、地址证明 `PROOF_OF_ADDRESS` 等）目前只显示给用户"请联系客服"，由运营在 Airwallex 后台处理。
+  - Airwallex 的 RFI 接口需要 API Key 有 `risk.rfi:read` 权限；没有权限时查询失败会被忽略，用户只看到"发卡机构核验中"。
 - 实名持卡人升级或创建后，Airwallex 还要做身份筛查，期间状态为 `PENDING`（缺资料时为 `INCOMPLETE`），通过后变为 `READY` 才能开卡。状态变化靠 `issuing.cardholder.*` Webhook 通知；没收到时，用户开卡前会先向渠道查询一次最新状态，管理员也可在用户详情里点持卡人旁的"刷新"手动拉取。
 - 证件照片目前只保存在平台，渠道只收到身份字段和证件号码。如果某个渠道要求上传证件照片（Airwallex 的 `document_front_file_id` 等字段），需要在适配器里接上它的文件上传接口。
 
@@ -218,6 +224,7 @@ PREFUNDED 卡的交易事件只做记录，用于展示交易明细，钱在销�
 | `issuing.card_transaction_event.success / failed / enriched` | 按交易事件记账（主路径） |
 | `issuing.card_transaction.*`、`issuing.card_transaction_lifecycle.*`、`issuing.transaction.succeeded / failed`（旧版） | 视为"这张卡有交易变动"，调 API 拉取最近 30 天的交易事件再记账（幂等，可与上面同时订阅） |
 | `issuing.card.low_remaining_transaction_limit`、`issuing.transaction_dispute.*` | 只存档，暂不处理 |
+| `rfi.action_required / answered / closed` | 只存档；RFI 和活体链接在用户打开页面时通过 API 查询 |
 
 Airwallex 至少投递一次、不保证顺序、失败会在约 3 天内指数退避重试：本平台按事件 `id` 去重，处理失败返回 5xx 让它重投。
 
@@ -236,7 +243,8 @@ Airwallex 至少投递一次、不保证顺序、失败会在约 3 天内指数�
 - [ ] 在沙箱确认这些文档没写清楚的地方：`card_transaction_event` Webhook 的 payload 结构（目前假设是 `data.object` 或 `data`）、金额的正负号约定、退款的事件形态、实时授权请求是否会重试或重复
 - [x] DELEGATE 持卡人只传 `email`、`mobile_number`（已按 Issuing 指南修正）
 - [ ] 在沙箱实测：DELEGATE 升级 INDIVIDUAL 时更新接口必填哪些字段、`issuing.cardholder.*` Webhook 是否带 `type`、`type` 字段何时变化
-- [ ] 确认 Airwallex 是否要求上传证件照片；需要的话在适配器里接文件上传接口，把平台保存的照片转过去
+- [ ] 确认 Airwallex 是否要求上传证件照片；需要的话在适配器里接文件上传接口，把平台保存的照片转过去（创建持卡人时的 `identification.document_front_file_id`，或回答 RFI 的 `ID_COPY` 问题）
+- [ ] 在沙箱用 Simulation API 触发一次持卡人 RFI，核对活体链接的返回结构，并确认 API Key 有 `risk.rfi:read` 权限
 - [ ] 证件照片的保留期限和删除策略（按当地法规），以及审核员的权限划分（目前所有管理员都能审核）
 - [ ] 实时授权接口的部署：必须和上游网络延迟低（同区域部署），并监控耗时（日志里有 `ms` 字段）
 - [ ] 定时对账任务：定期对活跃卡调用 sync-transactions；对透支用户做催收或冻卡处理

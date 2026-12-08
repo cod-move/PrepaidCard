@@ -19,6 +19,7 @@ import {
   type NormalizedEvent,
   type ProviderCard,
   type ProviderCardholder,
+  type IssuerRequest,
   type ProviderRemainingLimits,
   type SensitiveCardDetails,
   type UpdateCardInput,
@@ -121,6 +122,13 @@ export class MockAdapter implements CardIssuingProvider {
     this.cardholders.set(ch.providerId, ch);
     this.save();
     return { ...ch };
+  }
+
+  /** Issuer requests per cardholder (tests set them; none by default). */
+  readonly cardholderRequests = new Map<string, IssuerRequest[]>();
+
+  async listCardholderRequests(id: string): Promise<IssuerRequest[]> {
+    return this.cardholderRequests.get(id) ?? [];
   }
 
   async getCardholder(id: string): Promise<ProviderCardholder> {

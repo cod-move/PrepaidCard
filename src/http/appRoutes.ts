@@ -196,6 +196,15 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     return { user: s.auth.disableTotp(me(req)) };
   });
 
+  /**
+   * The user's real-name state. Platform approval is not the end: until the issuer has verified the
+   * identity too, `issuer` says where that stands (and carries a liveness link when one is asked for).
+   */
+  async function kycView(userId: string, fresh = false) {
+    const k = s.kyc.state(userId);
+    return k.status === 'APPROVED' ? { ...k, issuer: await s.cardholders.issuerVerification(userId, { fresh }) } : k;
+  }
+
   // ---------- profile ----------
   app.get('/me', async (req) => {
     const user = me(req);
@@ -203,7 +212,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
       user,
       elevatedUntil: isElevated(req) ? req.session!.elevatedUntil : null,
       cardholder: s.cardholders.active(user.id),
-      kyc: s.kyc.state(user.id),
+      kyc: await kycView(user.id),
       balances: s.wallet.balances(user.id),
       features: {
         devTools: opts.devTools,
@@ -217,7 +226,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   });
   // Real-name verification (optional, platform-level): reviewed by staff, then pushed to every channel.
   // Until approved, cards are non-personalized.
-  app.get('/kyc', async (req) => s.kyc.state(me(req).id));
+  app.get('/kyc', async (req) => kycView(me(req).id));
   /** State / province choices per country for the address form; other countries take no state. */
   app.get('/regions', async () => ({ states: STATES }));
   app.post('/kyc', { bodyLimit: KYC_BODY_LIMIT }, async (req, reply) => {
@@ -234,12 +243,14 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     }
     if (identity.identification.expiryDate <= new Date().toISOString().slice(0, 10)) throw new AppError(400, 'kyc_document_expired', '证件已过期');
     s.kyc.submit(user.id, identity, documents.map((d) => ({ kind: d.kind, data: Buffer.from(d.data, 'base64') })));
-    return reply.status(201).send(s.kyc.state(user.id));
+    return reply.status(201).send(await kycView(user.id));
   });
   app.post('/cardholder/refresh', async (req) => {
-    const ch = s.cardholders.active(me(req).id);
+    const user = me(req);
+    const ch = s.cardholders.active(user.id);
     if (!ch) throw notFound('Cardholder');
-    return s.cardholders.refresh(ch.id);
+    const cardholder = await s.cardholders.refresh(ch.id);
+    return { cardholder, kyc: await kycView(user.id, true) };
   });
 
   app.get('/pricing', async (req) => {

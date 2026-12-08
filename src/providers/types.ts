@@ -198,6 +198,29 @@ export interface CardIssuingProvider {
 
   /** Cheap authenticated call used by the admin console's "test connection". Throws on failure. */
   testConnection?(): Promise<void>;
+
+  /**
+   * Open requests for information the issuer raised about a cardholder (e.g. Airwallex RFI: liveness
+   * check, ID copy, proof of address), newest first. Absent when the channel has no such concept.
+   */
+  listCardholderRequests?(providerCardholderId: string): Promise<IssuerRequest[]>;
+}
+
+/** An issuer's request for more information about a cardholder. */
+export interface IssuerRequest {
+  id: string;
+  /** ACTION_REQUIRED: waiting for the cardholder; ANSWERED: under the issuer's review. */
+  status: 'ACTION_REQUIRED' | 'ANSWERED' | 'CLOSED';
+  expiresAt?: string;
+  questions: Array<{
+    id: string;
+    /** e.g. LIVENESS, ID_COPY, PROOF_OF_ADDRESS. */
+    key: string;
+    title: string;
+    /** Liveness check the cardholder completes on a phone with a camera. */
+    liveness?: { status: string; url?: string };
+    answered: boolean;
+  }>;
 }
 
 export class ProviderError extends Error {

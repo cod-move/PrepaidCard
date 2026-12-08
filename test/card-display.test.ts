@@ -16,9 +16,9 @@ let app: FastifyInstance;
 let services: Services;
 let mock: MockAdapter;
 
-function setup(secureFrame: boolean) {
+function setup(secureFrame: boolean, initialCardholderStatus?: 'PENDING') {
   const db = openDatabase(':memory:');
-  mock = new MockAdapter({ secureFrame });
+  mock = new MockAdapter({ secureFrame, initialCardholderStatus });
   app = buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
@@ -165,17 +165,53 @@ describe('non-personalized by default, platform-level real-name verification', (
     await c('POST', '/kyc', kycBody({ identification: { type: 'PASSPORT', number: 'E7654321', country: 'US', expiryDate: '2099-01-01' }, documents: [{ kind: 'ID_FRONT', data: JPEG }, { kind: 'SELFIE', data: JPEG }] }));
     const a = await adminClient();
     const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
-    assert.deepEqual((await a('POST', `/admin/api/kyc/${id}/approve`)).json().sync, [], 'no cardholder yet');
-    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const sent: unknown[] = [];
     const orig = mock.createCardholder.bind(mock);
     mock.createCardholder = async (input) => { sent.push(input); return orig(input); };
+    // Approval sends the identity to the issuer at once, so its own check starts before any card.
+    const sync = (await a('POST', `/admin/api/kyc/${id}/approve`)).json().sync;
+    assert.equal(sync.length, 1);
+    assert.equal(sync[0].cardholder.type, 'INDIVIDUAL');
+    assert.equal((await c('GET', '/me')).json().kyc.issuer.status, 'READY');
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
     assert.equal((await c('GET', '/me')).json().cardholder.type, 'INDIVIDUAL');
     assert.equal(personalizedOf(card.id), true);
     const input = sent[0] as { type: string; identification: { number: string; frontFileId?: string } };
     assert.equal(input.type, 'INDIVIDUAL');
     assert.equal(input.identification.number, 'E7654321');
+  });
+
+  it('platform approval is followed by the issuer\'s own check, incl. a liveness link', async () => {
+    setup(true, 'PENDING');
+    const { c } = await signedUp();
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const ch = (await a('POST', `/admin/api/kyc/${id}/approve`)).json().sync[0].cardholder;
+    assert.equal(ch.status, 'PENDING');
+    let kyc = (await c('GET', '/me')).json().kyc;
+    assert.equal(kyc.status, 'APPROVED');
+    assert.equal(kyc.issuer.status, 'REVIEW', 'not verified until the issuer says so');
+
+    mock.cardholderRequests.set(ch.providerCardholderId, [{
+      id: 'rfi_1', status: 'ACTION_REQUIRED', expiresAt: '2099-01-01T00:00:00Z',
+      questions: [
+        { id: 'q1', key: 'LIVENESS', title: '活体检测', liveness: { status: 'NOT_STARTED', url: 'https://example.com/liveness/abc' }, answered: false },
+        { id: 'q2', key: 'PROOF_OF_ADDRESS', title: '地址证明', answered: false },
+      ],
+    }]);
+    kyc = (await c('POST', '/cardholder/refresh')).json().kyc;
+    assert.equal(kyc.issuer.status, 'ACTION_REQUIRED');
+    assert.equal(kyc.issuer.liveness.url, 'https://example.com/liveness/abc');
+    assert.deepEqual(kyc.issuer.questions, ['地址证明']);
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    assert.equal((await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).statusCode, 409, 'no card before the issuer is done');
+
+    mock.cardholderRequests.delete(ch.providerCardholderId);
+    mock.setCardholderStatus(ch.providerCardholderId, 'READY');
+    assert.equal((await c('POST', '/cardholder/refresh')).json().kyc.issuer.status, 'READY');
+    assert.equal((await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).statusCode, 201);
   });
 
   it('rejection is shown to the user, who can resubmit', async () => {

@@ -227,6 +227,8 @@ function kycBanner(ch) {
     return html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>${k.status === 'REVOKED' ? '实名资料需要重新提交' : '实名认证未通过'}</b><div class="small">${k.rejectReason || '请检查资料后重新提交'}。不影响继续使用不记名卡。</div></div>
       <button class="btn sm" data-kyc>重新提交</button></div>`;
   }
+  const issuer = issuerBanner(k);
+  if (issuer) return issuer;
   // No cardholder yet is fine: one is created on the first card.
   if (!ch) return '';
   if (ch.status === 'PENDING' || ch.status === 'INCOMPLETE') {
@@ -239,7 +241,29 @@ function kycBanner(ch) {
   return '';
 }
 
+/** Platform-approved identity the issuer has not verified yet: what is going on, and what the user can do. */
+function issuerBanner(k) {
+  const v = k?.status === 'APPROVED' ? k.issuer : null;
+  if (!v || v.status === 'READY' || v.status === 'NOT_STARTED') return '';
+  const refresh = html`<button class="btn sm" data-kyc-refresh>${raw(icons.refresh)}刷新状态</button>`;
+  if (v.status === 'ACTION_REQUIRED') {
+    const more = v.questions?.length ? html`<div class="small">发卡机构还要求补充：${v.questions.join('、')}，请联系客服处理。</div>` : '';
+    if (!v.liveness) return html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>发卡机构需要补充资料</b>${more}</div>${refresh}</div>`;
+    return html`<div class="banner warn">${raw(icons.shield)}<div class="grow"><b>请完成活体检测</b>
+      <div class="small">发卡机构需要确认是你本人。请用<b>带摄像头的手机</b>打开链接，并准备好实名时使用的证件${v.liveness.expiresAt ? `，${fmtDate(v.liveness.expiresAt)} 前有效` : ''}。完成后通常几分钟内通过。</div>${more}</div>
+      <div class="row wrap"><a class="btn sm primary" href="${v.liveness.url}" target="_blank" rel="noopener noreferrer">开始检测</a>
+      <button class="btn sm" data-liveness-copy="${v.liveness.url}">${raw(icons.copy)}复制链接</button>${refresh}</div></div>`;
+  }
+  if (v.status === 'FAILED' || v.status === 'DISABLED') {
+    return html`<div class="banner danger">${raw(icons.alert)}<div class="grow"><b>实名核验异常</b><div class="small">实名信息未能通过发卡机构核验，请联系客服处理</div></div></div>`;
+  }
+  return html`<div class="banner warn">${raw(icons.clock)}<div class="grow"><b>发卡机构正在核验你的实名信息</b><div class="small">平台审核已通过，发卡机构核验通常几分钟内完成，通过后即可开实名卡</div></div>${refresh}</div>`;
+}
+
 function bindKyc(root) {
+  $$('[data-liveness-copy]', root).forEach((b) => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(b.dataset.livenessCopy); toast('已复制，请在手机上打开', 'success'); } catch { toast('复制失败，请手动复制', 'error'); }
+  }));
   $$('[data-kyc]', root).forEach((b) => b.addEventListener('click', openKycSheet));
   $$('[data-outbox]', root).forEach((b) => b.addEventListener('click', () => withBusy(b, openOutbox)));
   $$('[data-resend]', root).forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
@@ -259,7 +283,13 @@ function bindKyc(root) {
 const canIssue = () => state.me.user.emailVerified && (!state.me.cardholder || state.me.cardholder.status === 'READY');
 /** [label, tone] of the platform real-name verification. */
 const REAL_NAME = { NONE: ['未实名', ''], PENDING: ['审核中', 'warn'], APPROVED: ['已实名', 'ok'], REJECTED: ['未通过', 'bad'], REVOKED: ['需重新提交', 'warn'] };
-const realNameState = (k) => REAL_NAME[k?.status ?? 'NONE'];
+/** After platform approval: the issuer's own verification, until it is READY. */
+const ISSUER_STATE = { REVIEW: ['发卡机构核验中', 'warn'], ACTION_REQUIRED: ['待完成活体检测', 'warn'], FAILED: ['核验异常', 'bad'], DISABLED: ['核验异常', 'bad'] };
+const realNameState = (k) => {
+  const v = k?.status === 'APPROVED' ? k.issuer : null;
+  if (v?.status === 'ACTION_REQUIRED' && !v.liveness) return ['待补充资料', 'warn'];
+  return (v && ISSUER_STATE[v.status]) || REAL_NAME[k?.status ?? 'NONE'];
+};
 
 // =====================================================================
 // pages
@@ -558,7 +588,7 @@ async function profilePage(root, _p, stale) {
       <div class="panel panel-pad">
         <div class="row between"><h2>实名认证</h2>${pill(realNameState(me.kyc))}</div>
         ${me.kyc.status === 'APPROVED'
-          ? html`<p class="muted small">${me.kyc.fullName} · 之后新开的卡为实名卡，已开的卡保持原样。${ch?.type === 'DELEGATE' ? '发卡机构正在同步实名信息。' : ''}</p>`
+          ? html`<p class="muted small">${me.kyc.fullName} · ${me.kyc.issuer?.status === 'READY' || me.kyc.issuer?.status === 'NOT_STARTED' ? '之后新开的卡为实名卡，已开的卡保持原样。' : '平台审核已通过，还需发卡机构核验通过后才能开实名卡。'}</p>${issuerBanner(me.kyc)}`
           : me.kyc.status === 'PENDING'
             ? html`<p class="muted small">资料已于 ${fmtDate(me.kyc.submittedAt)} 提交，通常 1 个工作日内审核完成。审核期间可正常开卡和用卡（不记名卡）。</p>
                 <button class="btn" data-kyc-refresh>${raw(icons.refresh)}刷新状态</button>`

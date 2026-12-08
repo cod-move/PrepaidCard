@@ -31,6 +31,27 @@ function adapter(fetchImpl: typeof fetch) {
   });
 }
 
+describe('Airwallex RFIs', () => {
+  it('lists the open requests that concern one cardholder, with the liveness link', async () => {
+    const q = (source: string, extra: Record<string, unknown> = {}) => ({ id: `q_${source}`, sources: [{ id: source, type: 'CARDHOLDER' }], ...extra });
+    const { impl, calls } = fakeFetch((url) => url.includes('/authentication/login')
+      ? { status: 201, body: { token: 't', expires_at: new Date(Date.now() + 1_800_000).toISOString() } }
+      : { status: 200, body: { items: [
+        { id: 'rfi_a', status: 'ACTION_REQUIRED', active_request: { expires_at: '2099-01-01T00:00:00+0000', questions: [q('ch_1', { liveness: { status: 'NOT_STARTED', url: 'https://l.example/x' } }), q('ch_1', { key: 'ID_COPY', title: { en: 'ID copy', zh: '证件复印件' } })] } },
+        { id: 'rfi_b', status: 'ACTION_REQUIRED', active_request: { questions: [q('ch_2')] } },
+      ] } });
+    const list = await adapter(impl).listCardholderRequests('ch_1');
+    const rfiCall = calls.find((c) => c.url.includes('/api/v1/rfis'))!;
+    assert.match(rfiCall.url, /types=CARDHOLDER/);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.id, 'rfi_a');
+    assert.deepEqual(list[0]!.questions.map((x) => [x.key, x.title, x.liveness?.url, x.answered]), [
+      ['LIVENESS', 'LIVENESS', 'https://l.example/x', false],
+      ['ID_COPY', '证件复印件', undefined, false],
+    ]);
+  });
+});
+
 describe('Airwallex mapper', () => {
   it('builds a create-card body with major-unit limits and request_id', () => {
     const body = toCreateCardBody(

@@ -108,7 +108,7 @@ npm run typecheck
 
 - **Airwallex（默认 `AIRWALLEX_CARD_DETAILS=iframe`）**：服务端调用 `POST /api/v1/issuing/pantokens/create` 拿一个 1 分钟有效的令牌，前端用 iframe 加载 `https://airwallex.com/issuing/pci/v2/{card_id}/details#{token…}`，卡号由 Airwallex 页面直接渲染，**本平台不经手、不保存，不进入 PCI DSS 范围**。前端只接收来自该 iframe 精确来源的 postMessage（`loaded / resize / error`），30 秒后移除 iframe。CSP 的 `frame-src` 按渠道自动放行。需要 Airwallex 客户经理开通 PAN delegation。
 - **`AIRWALLEX_CARD_DETAILS=api`**：走 `GET /issuing/cards/{id}/details`，卡号经过本服务器（不落库、不记日志、`no-store`），只有平台自身通过 PCI DSS 才能用。iframe 模式下这个接口在适配器层被禁用。
-- **查看卡号失败**：渠道拒绝请求时返回 424 `upstream_error`（不用 502，Cloudflare 等代理会把源站的 502 换成自己的错误页），响应里的 `upstreamStatus` / `upstreamCode` 是 Airwallex 的原始状态码和错误码，message 是原文，服务器日志里有对应的 `upstream error` 记录。`pantokens/create` 返回 403 多半是账户没开通 PAN delegation 或 API Key 没有 Issuing 卡片权限。渠道暂时不可用（429、5xx、网络错误）返回 503。
+- **查看卡号失败**：渠道拒绝请求时返回 424 `upstream_error`（不用 502，Cloudflare 等代理会把源站的 502 换成自己的错误页），响应里的 `upstreamStatus` / `upstreamCode` 是 Airwallex 的原始状态码和错误码，message 是原文，服务器日志里有对应的 `upstream error` 记录。Airwallex 返回了请求追踪号时，会放在 `upstreamTraceId` 里，并以 `[trace: …]` 附在 message 末尾（开卡失败、实名同步失败的错误里也有），找 Airwallex 客服时直接提供这个追踪号。`pantokens/create` 返回 403 多半是账户没开通 PAN delegation 或 API Key 没有 Issuing 卡片权限。渠道暂时不可用（429、5xx、网络错误）返回 503。
 - **本地模拟渠道**：开启开发工具时，模拟渠道用本站的 `/dev/mock-pci.html` 模仿上述 iframe 流程（令牌一次性、1 分钟有效）；关闭开发工具时 `/dev/*` 一律 404。
 - 运营方 API `/v1/cards/:id/sensitive` 返回同样的结构：`{ mode: 'iframe', url, messagePrefix, expiresAt }` 或 `{ mode: 'direct', pan, cvv, … }`。
 

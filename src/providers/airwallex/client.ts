@@ -18,6 +18,21 @@ export interface AirwallexClientOptions {
 type Query = Record<string, string | number | boolean | undefined>;
 
 const PROVIDER = 'airwallex';
+
+/** Response headers that may carry Airwallex's id for a request, most specific first. */
+const TRACE_HEADERS = ['x-awx-traceid', 'x-awx-trace-id', 'x-awx-request-id', 'x-request-id', 'request-id', 'x-trace-id', 'x-amzn-trace-id'];
+
+/** Airwallex's id for a failed request, for its support: from a response header, else the error body. */
+export function traceIdOf(headers: Headers, body: unknown): string | undefined {
+  for (const h of TRACE_HEADERS) {
+    const v = headers.get(h);
+    if (v) return v.slice(0, 120);
+  }
+  for (const [k, v] of headers) if (/trace|request-?id/i.test(k) && v) return v.slice(0, 120);
+  const b = (body ?? {}) as Record<string, unknown>;
+  const v = b.trace_id ?? b.request_id ?? b.traceId;
+  return typeof v === 'string' && v ? v.slice(0, 120) : undefined;
+}
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 /** Airwallex tokens last 30 minutes; used when expires_at can't be parsed. */
 const FALLBACK_TOKEN_TTL_MS = 25 * 60_000;
@@ -81,11 +96,13 @@ export class AirwallexClient {
       // Validation errors name the offending field in `source` (e.g. individual.address.postcode).
       const err = (json ?? {}) as { code?: string; message?: string; source?: string };
       const detail = err.message ?? err.code ?? (text.slice(0, 200) || res.statusText);
+      const traceId = traceIdOf(res.headers, json);
       throw new ProviderError({
         provider: PROVIDER,
-        message: `Airwallex ${method} ${path} failed (${res.status}): ${detail}${err.source ? ` [field: ${err.source}]` : ''}`,
+        message: `Airwallex ${method} ${path} failed (${res.status}): ${detail}${err.source ? ` [field: ${err.source}]` : ''}${traceId ? ` [trace: ${traceId}]` : ''}`,
         httpStatus: res.status,
         code: err.code,
+        traceId,
         retryable: res.status === 429 || res.status >= 500,
       });
     }

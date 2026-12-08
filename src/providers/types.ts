@@ -229,14 +229,17 @@ export class ProviderError extends Error {
   readonly code: string | undefined;
   /** True when it is safe to retry the same request (network errors, 429, 5xx). */
   readonly retryable: boolean;
+  /** Upstream's id for the failed request (quote it to the issuer's support). */
+  readonly traceId: string | undefined;
 
-  constructor(opts: { provider: ProviderName; message: string; httpStatus?: number; code?: string; retryable: boolean; cause?: unknown }) {
+  constructor(opts: { provider: ProviderName; message: string; httpStatus?: number; code?: string; retryable: boolean; traceId?: string; cause?: unknown }) {
     super(opts.message, { cause: opts.cause });
     this.name = 'ProviderError';
     this.provider = opts.provider;
     this.httpStatus = opts.httpStatus;
     this.code = opts.code;
     this.retryable = opts.retryable;
+    this.traceId = opts.traceId;
   }
 }
 

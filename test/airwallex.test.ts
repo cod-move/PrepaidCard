@@ -31,6 +31,18 @@ function adapter(fetchImpl: typeof fetch) {
   });
 }
 
+describe('Airwallex trace ids', () => {
+  it('puts the trace id of a failed request in the error', async () => {
+    const impl = (async (input: string | URL) => String(input).includes('/authentication/login')
+      ? new Response(JSON.stringify({ token: 't', expires_at: new Date(Date.now() + 1_800_000).toISOString() }), { status: 201 })
+      : new Response(JSON.stringify({ code: 'access_denied', message: 'Access is denied to this resource' }), { status: 403, headers: { 'x-awx-traceid': 'trace-123' } })) as typeof fetch;
+    const err = await adapter(impl).getCard('card_1').catch((e: unknown) => e);
+    assert.ok(err instanceof ProviderError);
+    assert.equal(err.traceId, 'trace-123');
+    assert.match(err.message, /\[trace: trace-123\]$/);
+  });
+});
+
 describe('Airwallex RFIs', () => {
   it('lists the open requests that concern one cardholder, with the liveness link', async () => {
     const q = (source: string, extra: Record<string, unknown> = {}) => ({ id: `q_${source}`, sources: [{ id: source, type: 'CARDHOLDER' }], ...extra });

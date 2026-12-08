@@ -57,11 +57,11 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     if (err instanceof AppError) return reply.status(err.status).send({ error: { code: err.code, message: err.message } });
     if (err instanceof WebhookVerificationError) return reply.status(401).send({ error: { code: 'invalid_signature', message: err.message } });
     if (err instanceof ProviderError) {
-      req.log.warn({ err, provider: err.provider, upstreamStatus: err.httpStatus, upstreamCode: err.code }, 'upstream error');
+      req.log.warn({ err, provider: err.provider, upstreamStatus: err.httpStatus, upstreamCode: err.code, upstreamTraceId: err.traceId }, 'upstream error');
       return reply
         // Not 502: proxies such as Cloudflare replace an origin 502/504 with their own error page.
         .status(err.retryable ? 503 : 424)
-        .send({ error: { code: err.retryable ? 'upstream_unavailable' : 'upstream_error', message: err.message, upstreamStatus: err.httpStatus ?? null, upstreamCode: err.code ?? null } });
+        .send({ error: { code: err.retryable ? 'upstream_unavailable' : 'upstream_error', message: err.message, upstreamStatus: err.httpStatus ?? null, upstreamCode: err.code ?? null, upstreamTraceId: err.traceId ?? null } });
     }
     if (err instanceof RangeError) return reply.status(400).send({ error: { code: 'invalid_argument', message: err.message } });
     const status = (err as { statusCode?: number }).statusCode;

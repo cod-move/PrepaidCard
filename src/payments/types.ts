@@ -21,6 +21,11 @@ export interface CreatePaymentInput {
   /** Where the hosted checkout sends the user afterwards. */
   redirectUrl: string;
   description: string;
+  /** Sub-method picked by the user, one of the gateway's methods() ids (e.g. alipay). */
+  method?: string;
+  /** Payer's IP and device class, for gateways that want them. */
+  clientIp?: string;
+  device?: 'pc' | 'mobile';
 }
 
 export interface CreatedPayment {
@@ -48,6 +53,15 @@ export interface GatewayNotification {
   txId: string | null;
 }
 
+/** What a gateway may need to know about an order it is told about. */
+export interface NotifiedOrder {
+  currency: string;
+  /** Minor units of currency. */
+  amount: number;
+  /** Amount quoted to the payer, in the gateway's units. */
+  payAmount: string | null;
+}
+
 export interface PaymentGateway {
   readonly name: string;
   /** Human label for the UI. */
@@ -55,12 +69,17 @@ export interface PaymentGateway {
   /** Configured and switched on. */
   enabled(): boolean;
   limits(): GatewayLimits;
+  /** Payment methods users choose between (e.g. Alipay / WeChat Pay); absent = one method, the gateway itself. */
+  methods?(): Array<{ id: string; label: string }>;
+  /** When the payer pays in another currency than the wallet's: that currency and the rate per wallet currency (for display). */
+  payCurrency?(): { currency: string; rates: Record<string, string> };
   createPayment(input: CreatePaymentInput): Promise<CreatedPayment>;
   /**
    * Verifies authenticity (throws WebhookVerificationError) and normalizes a callback.
-   * `currencyOf` resolves the order currency so the gateway can convert the paid amount to minor units.
+   * `orderOf` looks up the order so the gateway can check / convert the paid amount.
+   * GET callbacks pass their query string as rawBody.
    */
-  parseNotification(rawBody: string, currencyOf: (orderId: string) => string | undefined): GatewayNotification;
+  parseNotification(rawBody: string, orderOf: (orderId: string) => NotifiedOrder | undefined): GatewayNotification;
   /** Body to answer a successfully handled callback with. */
   readonly ackBody: string;
 }

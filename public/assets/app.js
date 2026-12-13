@@ -922,66 +922,95 @@ const creditOf = (o) => o.creditAmount ?? o.amount;
 const DEPOSIT_STATUS = {
   CREATING: ['创建中', 'info'], PENDING: ['待支付', 'warn'], PAID: ['已到账', 'ok'], EXPIRED: ['已过期', ''], FAILED: ['失败', 'bad'],
 };
+const EPAY_LABEL = { alipay: '支付宝', wxpay: '微信支付', qqpay: 'QQ 钱包', bank: '云闪付', jdpay: '京东支付', paypal: 'PayPal' };
+const isFiatPay = (m) => Boolean(m && m.startsWith('epay.'));
 const PAY_METHOD = (m) => {
   if (!m) return '—';
+  if (isFiatPay(m)) return EPAY_LABEL[m.slice(5)] ?? m.slice(5);
   const [coin, net] = m.split('.');
   const nets = { trc20: 'TRON (TRC20)', erc20: 'Ethereum (ERC20)', bep20: 'BSC (BEP20)', polygon: 'Polygon', solana: 'Solana', aptos: 'Aptos', xlayer: 'X Layer', arbitrum: 'Arbitrum One', base: 'Base', plasma: 'Plasma', ton: 'TON', trx: 'TRON', eth: 'Ethereum', bnb: 'BSC', gram: 'TON' };
   return `${coin.toUpperCase()} · ${nets[net] ?? net}`;
 };
-const coinOf = (m) => (m ? (['trx', 'eth', 'bnb', 'gram'].includes(m.split('.')[1]) ? m.split('.')[1].toUpperCase() : m.split('.')[0].toUpperCase()) : '');
+const coinOf = (m) => (isFiatPay(m) ? 'CNY' : m ? (['trx', 'eth', 'bnb', 'gram'].includes(m.split('.')[1]) ? m.split('.')[1].toUpperCase() : m.split('.')[0].toUpperCase()) : '');
 
-/** `prefill` ({ currency, amount }) is optional; called as a click handler it receives the event. */
+/** CNY due for a wallet amount at an EPay-style rate (same rounding as the server). */
+const payDue = (gross, cur, rate) => (Math.max(Math.round((gross / 10 ** fractionDigits(cur)) * Number(rate) * 100), 1) / 100).toFixed(2);
+
+/** prefill ({ currency, amount }) is optional; called as a click handler it receives the event. */
 async function openDepositSheet(prefill) {
   const pre = prefill && !(prefill instanceof Event) ? prefill : {};
   let opts;
   try { opts = await api('GET', '/deposits/options'); } catch (e) { return toast(e.message, 'error'); }
   if (!opts.available) return toast('充值暂未开放', 'error');
   if (!state.me.user.emailVerified) return toast('请先验证邮箱', 'error');
+  const methods = opts.methods?.length ? opts.methods : [{ id: opts.gateway, label: opts.label, currencies: opts.currencies, minAmount: opts.minAmount, maxAmount: opts.maxAmount }];
   let pricing = null;
-  const cur0 = opts.currencies.includes(pre.currency) ? pre.currency : opts.currencies[0];
+  const method0 = methods.find((m) => m.currencies.includes(pre.currency)) ?? methods[0];
   openSheet({
     title: '钱包充值',
     submitLabel: '下一步',
     body: html`<div class="form">
-      <div class="banner info small">${raw(icons.wallet)}<div class="grow">${opts.label}。下单后按页面显示的金额和地址转账，到账后自动入账。</div></div>
+      ${methods.length > 1 ? html`<div class="field"><span>支付方式</span><div class="segmented">${methods.map((m) => html`<label><input type="radio" name="method" value="${m.id}" ${m.id === method0.id ? 'checked' : ''}><div class="seg"><b>${m.label}</b></div></label>`)}</div></div>`
+        : html`<div class="banner info small">${raw(icons.wallet)}<div class="grow">${methods[0].label}</div></div>`}
       <div class="fields-2">
-        <label class="field"><span>到账币种</span><select class="input" name="currency">${opts.currencies.map((c) => html`<option>${c}</option>`)}</select></label>
+        <label class="field"><span>到账币种</span><select class="input" name="currency"></select></label>
         <label class="field"><span>到账金额</span><input class="input" name="amount" inputmode="decimal" placeholder="100.00" autofocus></label>
       </div>
       <p class="small muted" data-range></p>
-      <div class="fee-box small" data-fees></div></div>`,
+      <div class="fee-box small" data-fees></div>
+      <p class="small muted" data-hint></p></div>`,
     onOpen(dlg) {
       const form = $('form', dlg);
+      const method = () => methods.find((m) => m.id === (form.method?.value ?? method0.id)) ?? method0;
       const render = () => {
+        const m = method();
         const cur = form.currency.value;
-        $('[data-range]', dlg).textContent = `到账金额 ${money(opts.minAmount, cur)} – ${money(opts.maxAmount, cur)}，手续费另计`;
+        $('[data-range]', dlg).textContent = `到账金额 ${money(m.minAmount, cur)} – ${money(m.maxAmount, cur)}，手续费另计`;
+        $('[data-hint]', dlg).textContent = m.pay
+          ? `下单后跳转到${m.label}付款，按人民币支付（1 ${cur} = ${m.pay.rates[cur]} CNY），付款成功后自动入账。`
+          : '下单后按页面显示的金额和地址转账，到账后自动入账。';
         if (!pricing) return;
         const credit = toMinor(form.amount.value, cur);
         const gross = depositGross(credit, pricing.deposit);
+        const rate = m.pay?.rates?.[cur];
         $('[data-fees]', dlg).innerHTML = String(html`
           <div class="row between"><span>到账金额</span><b>${credit > 0 ? money(credit, cur) : '—'}</b></div>
           <div class="row between"><span>手续费（${depositFeeText(pricing.deposit, cur)}）</span><b>${credit > 0 ? money(gross - credit, cur) : '—'}</b></div>
-          <div class="row between"><span>需支付</span><b>${credit > 0 ? money(gross, cur) : '—'}</b></div>`);
+          <div class="row between"><span>需支付</span><b>${credit > 0 ? (rate ? `¥${payDue(gross, cur, rate)}` : money(gross, cur)) : '—'}</b></div>`);
       };
       const load = async () => {
         pricing = await api('GET', `/pricing?currency=${form.currency.value}`).catch(() => null);
         render();
       };
-      form.currency.value = cur0;
+      const fillCurrencies = (want) => {
+        const m = method();
+        form.currency.innerHTML = String(html`${m.currencies.map((c) => html`<option>${c}</option>`)}`);
+        form.currency.value = m.currencies.includes(want) ? want : m.currencies[0];
+      };
+      fillCurrencies(pre.currency);
+      const cur0 = form.currency.value;
       if (pre.amount > 0 && pre.currency === cur0) {
-        const a = Math.max(pre.amount, opts.minAmount);
+        const a = Math.max(pre.amount, method().minAmount);
         form.amount.value = (a / 10 ** fractionDigits(cur0)).toFixed(fractionDigits(cur0));
       }
+      form.querySelectorAll('input[name=method]').forEach((r) => r.addEventListener('change', () => {
+        const before = form.currency.value;
+        fillCurrencies(before);
+        if (form.currency.value !== before) load(); else render();
+      }));
       form.currency.addEventListener('change', load);
       form.amount.addEventListener('input', render);
       load();
     },
     async onSubmit(form) {
+      const m = methods.find((x) => x.id === (form.method?.value ?? method0.id)) ?? method0;
       const currency = form.currency.value;
       const amount = toMinor(form.amount.value, currency);
       if (!(amount > 0)) throw new Error('请输入有效金额');
-      if (amount < opts.minAmount || amount > opts.maxAmount) throw new Error(`到账金额需在 ${money(opts.minAmount, currency)} – ${money(opts.maxAmount, currency)} 之间`);
-      const order = await api('POST', '/deposits', { currency, amount });
+      if (amount < m.minAmount || amount > m.maxAmount) throw new Error(`到账金额需在 ${money(m.minAmount, currency)} – ${money(m.maxAmount, currency)} 之间`);
+      const order = await api('POST', '/deposits', { currency, amount, ...(m.id ? { method: m.id } : {}) });
+      // Cashier-style gateways: go straight to the payment page; the order page stays reachable from the records.
+      if (order.payUrl && !order.payAddress && order.gateway === 'epay') { location.href = order.payUrl; return; }
       go(`/deposits/${order.id}`);
     },
   });
@@ -1007,12 +1036,21 @@ async function depositPage(root, [id], stale) {
   if (stale()) return;
   const pending = o.status === 'PENDING';
   const coin = coinOf(o.payMethod);
+  const fiat = isFiatPay(o.payMethod);
   root.innerHTML = String(html`
     <div class="page-head"><div><a href="#/deposits" class="small">← 充值记录</a><h1>充值 ${money(creditOf(o), o.currency)}</h1>
       <p class="sub muted small">订单号 <span class="mono">${o.id.slice(0, 8)}</span> · ${fmtDate(o.createdAt)}</p></div>
       ${pill(DEPOSIT_STATUS[o.status] ?? [o.status, ''])}</div>
     <div class="stack narrow">
-      ${pending ? html`<div class="panel panel-pad pay-box">
+      ${pending && fiat ? html`<div class="panel panel-pad pay-box">
+        <div class="pay-amount"><span class="muted small">需支付</span><b class="mono">¥${o.payAmount ?? '—'}</b></div>
+        <p class="small muted">支付方式：<b>${PAY_METHOD(o.payMethod)}</b></p>
+        ${o.payQr ? html`<div class="qr"><img src="${o.payQr}" alt="付款二维码" width="180" height="180"></div><p class="small muted center">请用${PAY_METHOD(o.payMethod)}扫码付款</p>` : ''}
+        <p class="small center" data-countdown></p>
+        ${o.payUrl ? html`<a class="btn primary block lg" href="${o.payUrl}">前往${PAY_METHOD(o.payMethod)}付款</a>` : ''}
+        <p class="small muted center">付款成功后通常几秒内到账，本页会自动刷新。</p>
+      </div>` : ''}
+      ${pending && !fiat ? html`<div class="panel panel-pad pay-box">
         <div class="pay-amount"><span class="muted small">请转账</span><b class="mono">${o.payAmount ?? '—'} ${coin}</b>
           <button class="btn ghost icon" data-copy="${o.payAmount ?? ''}" aria-label="复制金额">${raw(icons.copy)}</button></div>
         <p class="small muted">网络：<b>${PAY_METHOD(o.payMethod)}</b>。请务必按<b>完全一致</b>的金额转账，否则无法自动到账。</p>
@@ -1026,7 +1064,7 @@ async function depositPage(root, [id], stale) {
       </div>` : ''}
       ${o.status === 'PAID' ? html`<div class="panel empty">${raw(icons.check)}<h3>已到账</h3><p class="small">${fmtDate(o.paidAt)}</p>
         <p class="mt"><a class="btn" href="#/">返回总览</a></p></div>` : ''}
-      ${o.status === 'EXPIRED' ? html`<div class="panel empty">${raw(icons.alert)}<h3>订单已过期</h3><p class="small">如果你已经转账，请联系客服并提供交易哈希。</p>
+      ${o.status === 'EXPIRED' ? html`<div class="panel empty">${raw(icons.alert)}<h3>订单已过期</h3><p class="small">${fiat ? '如果你已经付款，请联系客服并提供订单号和付款记录。' : '如果你已经转账，请联系客服并提供交易哈希。'}</p>
         <p class="mt"><button class="btn primary" data-deposit>重新充值</button></p></div>` : ''}
       ${o.status === 'FAILED' ? html`<div class="panel empty">${raw(icons.alert)}<h3>下单失败</h3><p class="small">${o.failureReason ?? ''}</p>
         <p class="mt"><button class="btn primary" data-deposit>重新充值</button></p></div>` : ''}
@@ -1035,7 +1073,7 @@ async function depositPage(root, [id], stale) {
         ${o.fee !== null ? html`<div><dt>手续费</dt><dd>${o.fee ? money(o.fee, o.currency) : '免费'}</dd></div><div><dt>支付金额</dt><dd>${money(o.amount, o.currency)}</dd></div>` : ''}
         <div><dt>支付方式</dt><dd>${PAY_METHOD(o.payMethod)}</dd></div>
         ${o.payAmount ? html`<div><dt>应付</dt><dd class="mono">${o.payAmount} ${coin}</dd></div>` : ''}
-        ${o.txId ? html`<div><dt>交易哈希</dt><dd class="mono addr">${o.txId}</dd></div>` : ''}
+        ${o.txId ? html`<div><dt>${fiat ? '支付单号' : '交易哈希'}</dt><dd class="mono addr">${o.txId}</dd></div>` : ''}
         ${o.expiresAt && pending ? html`<div><dt>有效期至</dt><dd>${fmtDate(o.expiresAt)}</dd></div>` : ''}
       </dl></div>
     </div>`);

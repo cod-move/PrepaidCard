@@ -919,7 +919,8 @@ function openRuleSheet(products, init = {}) {
 const TERMINAL = new Set(['CLOSED', 'EXPIRED', 'FAILED', 'LOST', 'STOLEN']);
 const limitText = (n) => (n ? `${n} 张` : '不限');
 const DEPOSIT_STATUS = { CREATING: ['创建中', 'info'], PENDING: ['待支付', 'warn'], PAID: ['已到账', 'ok'], EXPIRED: ['已过期', ''], FAILED: ['失败', 'bad'] };
-const GATEWAY = { bepusdt: 'BEpusdt', mock: '模拟支付' };
+const GATEWAY = { bepusdt: 'BEpusdt', epay: '易支付', mock: '模拟支付' };
+const EPAY_TYPE = { alipay: '支付宝', wxpay: '微信支付', qqpay: 'QQ 钱包', bank: '云闪付', jdpay: '京东支付', paypal: 'PayPal' };
 
 async function depositsPage(root, _p, stale) {
   const query = q();
@@ -974,8 +975,10 @@ const major = (minor) => (minor / 100).toFixed(2);
 async function settingsPage(root, _p, stale) {
   const st = await adminApi('GET', '/settings');
   if (stale()) return;
-  const { smtp, cards, bepusdt: b, deposits, currencies: cu } = st;
-  const GATEWAY_NAME = { bepusdt: 'BEpusdt', mock: '模拟支付' };
+  const { smtp, cards, bepusdt: b, epay: ep, deposits, currencies: cu } = st;
+  const GATEWAY_NAME = GATEWAY;
+  const onGateways = cu.gateways ?? [];
+  const gwPill = (name) => (onGateways.some((g) => g.name === name) ? pill(['已开放充值', 'ok']) : deposits.gateway === 'mock' ? pill(['未启用（开发环境用模拟支付）', 'warn']) : pill(['未启用', 'warn']));
   const curBoxes = (name, selected, note) => html`<div class="row wrap">${cu.choices.map((c) => html`<label class="check"><input type="checkbox" name="${name}" value="${c}" ${selected.includes(c) ? 'checked' : ''}> ${c}${note?.(c) ?? ''}</label>`)}</div>`;
   root.innerHTML = String(html`
     <div class="page-head"><div><h1>系统设置</h1><p class="sub muted small">保存前需要二次验证；密码和令牌加密存储，保存后不再显示。</p></div></div>
@@ -1005,8 +1008,8 @@ async function settingsPage(root, _p, stale) {
         <h2>币种</h2>
         <p class="small muted">用户开卡和钱包充值可选的币种。关闭某个币种不影响已有的卡和余额。</p>
         <div class="field"><span>开卡币种</span>${curBoxes('card', cu.card)}</div>
-        <div class="field"><span>充值币种</span>${curBoxes('deposit', cu.configured, (c) => (cu.gateway && !cu.gatewaySupports.includes(c) ? html` <small class="muted">（${GATEWAY_NAME[cu.gateway] ?? cu.gateway} 不支持）</small>` : ''))}
-          <small class="muted">${cu.gateway ? `当前支付网关：${GATEWAY_NAME[cu.gateway] ?? cu.gateway}，支持 ${cu.gatewaySupports.join(' / ')}；网关不支持的币种不会出现在充值页。` : '当前没有启用的支付网关。'}充值币种最好也开放开卡，否则充进来的余额无法用于开卡。</small></div>
+        <div class="field"><span>充值币种</span>${curBoxes('deposit', cu.configured, (c) => (onGateways.length && !cu.gatewaySupports.includes(c) ? html` <small class="muted">（已启用的网关都不支持）</small>` : ''))}
+          <small class="muted">${onGateways.length ? `已启用：${onGateways.map((g) => `${GATEWAY_NAME[g.name] ?? g.name}（${g.currencies.join(' / ') || '无'}）`).join('，')}；网关不支持的币种不会出现在该支付方式下。` : '当前没有启用的支付网关。'}充值币种最好也开放开卡，否则充进来的余额无法用于开卡。</small></div>
         <div class="row wrap"><button class="btn primary" type="submit">保存</button>${cu.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(cu.updatedAt)}</span>` : ''}</div>
       </form>
 
@@ -1025,7 +1028,7 @@ async function settingsPage(root, _p, stale) {
       </form>
 
       <form class="panel panel-pad form" data-bep>
-        <div class="row between"><h2>支付网关 · BEpusdt</h2>${deposits.gateway === 'bepusdt' ? pill(['已开放充值', 'ok']) : deposits.gateway === 'mock' ? pill(['未启用（开发环境用模拟支付）', 'warn']) : pill(['未启用', 'warn'])}</div>
+        <div class="row between"><h2>支付网关 · BEpusdt</h2>${gwPill('bepusdt')}</div>
         <p class="small muted">用户充值时在 BEpusdt 下单，链上到账后 BEpusdt 回调本平台，验签通过即入账。BEpusdt 需要能访问下方回调地址。</p>
         <label class="check"><input type="checkbox" name="enabled" ${b.enabled ? 'checked' : ''}> 启用</label>
         <div class="fields-2">
@@ -1046,6 +1049,36 @@ async function settingsPage(root, _p, stale) {
         <div class="field"><span>回调地址（自动传给 BEpusdt）</span><div class="secret-key"><span class="mono">${b.notifyUrl}</span></div>
           <small class="muted">由 PUBLIC_BASE_URL 决定。本地 localhost 地址 BEpusdt 访问不到，联调需用公网地址或内网穿透。</small></div>
         <div class="row wrap"><button class="btn primary" type="submit">保存</button>${b.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(b.updatedAt)}</span>` : ''}</div>
+      </form>
+
+      <form class="panel panel-pad form" data-epay>
+        <div class="row between"><h2>支付网关 · 易支付</h2>${gwPill('epay')}</div>
+        <p class="small muted">对接彩虹易支付等兼容 MD5 签名的易支付站点，用户用支付宝、微信等以人民币付款，按下方汇率折算入账。可以和 BEpusdt 同时启用，用户充值时自己选择支付方式。</p>
+        <label class="check"><input type="checkbox" name="enabled" ${ep.enabled ? 'checked' : ''}> 启用</label>
+        <div class="fields-2">
+          <label class="field"><span>接口地址</span><input class="input" name="baseUrl" value="${ep.baseUrl}" placeholder="https://pay.example.com"></label>
+          <label class="field"><span>对接方式</span><select class="input" name="mode">
+            <option value="submit" ${ep.mode === 'submit' ? 'selected' : ''}>页面跳转（submit.php，兼容性最好）</option>
+            <option value="mapi" ${ep.mode === 'mapi' ? 'selected' : ''}>API 下单（mapi.php，可直接出二维码）</option></select></label>
+        </div>
+        <div class="fields-2">
+          <label class="field"><span>商户 ID</span><input class="input" name="pid" value="${ep.pid}" autocomplete="off"></label>
+          <label class="field"><span>商户密钥</span><input class="input" type="password" name="key" autocomplete="new-password" placeholder="${ep.hasKey ? '已设置，留空不修改' : '未设置'}"></label>
+        </div>
+        <div class="field"><span>支付方式（按勾选顺序展示，需易支付站点已开通）</span><div class="row wrap">${ep.typeChoices.map((t) => html`<label class="check"><input type="checkbox" name="types" value="${t}" ${ep.types.includes(t) ? 'checked' : ''}> ${EPAY_TYPE[t] ?? t}</label>`)}</div></div>
+        <div class="field"><span>汇率（1 单位钱包币种 = 多少人民币；留空 = 该币种不能用易支付充值）</span>
+          <div class="fields-3">${cu.choices.map((c) => html`<label class="field"><span>${c}</span><input class="input" name="rate_${c}" inputmode="decimal" value="${ep.rates[c] ?? ''}" placeholder="${c === 'USD' ? '如 7.25' : ''}"></label>`)}</div>
+          <small class="muted">固定汇率，不会自动更新，请按需调整。下单时按当时的汇率算出人民币金额并固定在订单上。</small></div>
+        <div class="fields-2">
+          <div class="fields-2">
+            <label class="field"><span>单笔最小到账</span><input class="input" name="min" inputmode="decimal" value="${major(ep.minAmount)}"></label>
+            <label class="field"><span>单笔最大到账</span><input class="input" name="max" inputmode="decimal" value="${major(ep.maxAmount)}"></label>
+          </div>
+          <label class="field"><span>订单有效期（分钟）</span><input class="input" name="timeoutMinutes" inputmode="numeric" value="${ep.timeoutMinutes}"></label>
+        </div>
+        <div class="field"><span>异步通知地址（自动传给易支付）</span><div class="secret-key"><span class="mono">${ep.notifyUrl}</span></div>
+          <small class="muted">由 PUBLIC_BASE_URL 决定，易支付服务器需要能访问到（GET 或 POST 均可）。付款后用户浏览器回到 ${ep.returnUrl}，带签名的结果也会被处理，作为通知丢失时的兜底。</small></div>
+        <div class="row wrap"><button class="btn primary" type="submit">保存</button>${ep.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(ep.updatedAt)}</span>` : ''}</div>
       </form>
     </div>`);
 
@@ -1111,6 +1144,26 @@ async function settingsPage(root, _p, stale) {
       currencies: b.currencies, minAmount, maxAmount, rate: bf.rate.value.trim(), ...(bf.token.value ? { token: bf.token.value } : {}),
     }).catch((ex) => toast(ex.message, 'error'));
   });
+  bindEpayForm(root, save, cu);
+}
+
+function bindEpayForm(root, save, cu) {
+  const ef = $('[data-epay]', root);
+  ef.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const minAmount = toMinor(ef.min.value, 'USD');
+    const maxAmount = toMinor(ef.max.value, 'USD');
+    if (!(minAmount > 0) || !(maxAmount > 0)) return toast('请填写有效的金额范围', 'error');
+    const types = [...ef.querySelectorAll('input[name=types]:checked')].map((i) => i.value);
+    if (!types.length) return toast('至少开放一种支付方式', 'error');
+    const rates = Object.fromEntries(cu.choices.map((c) => [c, ef[`rate_${c}`].value.trim()]));
+    const bad = Object.entries(rates).find(([, r]) => r && !(/^[0-9]+(\.[0-9]{1,6})?$/.test(r) && Number(r) > 0));
+    if (bad) return toast(`${bad[0]} 汇率格式不正确`, 'error');
+    save(ef, '/settings/epay', {
+      enabled: ef.enabled.checked, baseUrl: ef.baseUrl.value.trim(), mode: ef.mode.value, pid: ef.pid.value.trim(), types, rates,
+      timeoutMinutes: Number(ef.timeoutMinutes.value), minAmount, maxAmount, ...(ef.key.value ? { key: ef.key.value } : {}),
+    }).catch((ex) => toast(ex.message, 'error'));
+  });
 }
 
 async function emailsPage(root, _p, stale) {
@@ -1131,7 +1184,7 @@ const ACTION = {
   'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
-  'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.currencies': '修改币种',
+  'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.epay': '修改易支付', 'settings.currencies': '修改币种',
   'channel.create': '新增渠道', 'channel.update': '修改渠道', 'channel.enable': '启用渠道', 'channel.disable': '停用渠道', 'channel.default': '设置默认渠道', 'channel.delete': '删除渠道',
 };
 

@@ -70,13 +70,43 @@ export const bepusdtSchema = z.object({
 });
 export type BepusdtSettings = z.output<typeof bepusdtSchema>;
 
+/** Currencies the platform can offer for cards and wallets (all have 2 decimals). */
+export const PLATFORM_CURRENCIES = ['USD', 'EUR', 'GBP', 'HKD', 'SGD', 'AUD'] as const;
+
+/** Payment types an EPay (易支付) site may offer; which ones work depends on the site. */
+export const EPAY_TYPES = ['alipay', 'wxpay', 'qqpay', 'bank', 'jdpay', 'paypal'] as const;
+export type EpayType = (typeof EPAY_TYPES)[number];
+
+/** CNY per 1 unit of a wallet currency, e.g. "7.25"; "" = that currency cannot be topped up via EPay. */
+const epayRate = z.string().trim().max(20).regex(/^([0-9]+(\.[0-9]{1,6})?)?$/, '汇率格式不正确').default('');
+
+export const epaySchema = z.object({
+  enabled: z.boolean().default(false),
+  /** Site root, e.g. https://pay.example.com (submit.php / mapi.php live under it). */
+  baseUrl: z.string().trim().max(300).default(''),
+  /** 商户 ID. */
+  pid: z.string().trim().max(40).default(''),
+  /** 商户密钥 (MD5). Sealed. */
+  key: z.string().max(2000).optional(),
+  /** submit: redirect to the site's cashier (works everywhere); mapi: API order, returns pay link / QR. */
+  mode: z.enum(['submit', 'mapi']).default('submit'),
+  /** Offered to users, in this order. */
+  types: z.array(z.enum(EPAY_TYPES)).min(1, '至少开放一种支付方式').default(['alipay', 'wxpay']),
+  /** EPay charges in CNY: the wallet currencies it can take, each with its rate. */
+  rates: z.object(Object.fromEntries(PLATFORM_CURRENCIES.map((c) => [c, epayRate])) as Record<(typeof PLATFORM_CURRENCIES)[number], typeof epayRate>).prefault({}),
+  /** Minutes before an unpaid order is shown as expired (a late verified payment is still credited). */
+  timeoutMinutes: z.number().int().min(5).max(1440).default(30),
+  /** Per-order limits, minor units of the wallet currency. */
+  minAmount: z.number().int().min(1).default(1_000),
+  maxAmount: z.number().int().min(1).default(1_000_000),
+});
+export type EpaySettings = z.output<typeof epaySchema>;
+
 export const channelSettingsSchema = z.object({
   /** Default issuing channel chosen in the admin console; '' = DEFAULT_PROVIDER from the environment. */
   defaultChannel: z.string().max(40).default(''),
 });
 
-/** Currencies the platform can offer for cards and wallets (all have 2 decimals). */
-export const PLATFORM_CURRENCIES = ['USD', 'EUR', 'GBP', 'HKD', 'SGD', 'AUD'] as const;
 
 export const currencySettingsSchema = z.object({
   /** Currencies users may open cards in. */
@@ -86,10 +116,10 @@ export const currencySettingsSchema = z.object({
 });
 export type CurrencySettings = z.output<typeof currencySettingsSchema>;
 
-const SCHEMAS = { smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, channels: channelSettingsSchema, currencies: currencySettingsSchema } as const;
+const SCHEMAS = { smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, epay: epaySchema, channels: channelSettingsSchema, currencies: currencySettingsSchema } as const;
 type Key = keyof typeof SCHEMAS;
 type ValueOf<K extends Key> = z.output<(typeof SCHEMAS)[K]>;
-const SECRET_FIELDS: Record<Key, string[]> = { smtp: ['password'], cards: [], bepusdt: ['token'], channels: [], currencies: [] };
+const SECRET_FIELDS: Record<Key, string[]> = { smtp: ['password'], cards: [], bepusdt: ['token'], epay: ['key'], channels: [], currencies: [] };
 
 export class SettingsService {
   private readonly db: Db;

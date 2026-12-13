@@ -8,7 +8,7 @@ import { AppError } from '../errors.ts';
 import type { User } from '../services/users.ts';
 import { isElevated, sessionHook, stepUpRequired } from './appRoutes.ts';
 import { currency } from './routes.ts';
-import { amountRangeSchema, bepusdtSchema, cardLimitSchema, currencySettingsSchema, PLATFORM_CURRENCIES, smtpSchema } from '../services/settings.ts';
+import { amountRangeSchema, bepusdtSchema, epaySchema, EPAY_TYPES, cardLimitSchema, currencySettingsSchema, PLATFORM_CURRENCIES, smtpSchema } from '../services/settings.ts';
 import { CHANNEL_TYPES } from '../services/channels.ts';
 import { CARD_TYPES, FEE_KINDS, type CardProduct } from '../services/fees.ts';
 
@@ -368,6 +368,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     smtp: { ...s.settings.view('smtp'), activeSource: s.mailer.source },
     cards: s.settings.view('cards'),
     bepusdt: { ...s.settings.view('bepusdt'), notifyUrl: s.deposits.notifyUrl('bepusdt') },
+    epay: { ...s.settings.view('epay'), notifyUrl: s.deposits.notifyUrl('epay'), returnUrl: s.deposits.returnUrl('epay', '<订单号>'), typeChoices: EPAY_TYPES },
     deposits: s.deposits.options(),
     currencies: { card: s.settings.get('currencies').card, ...s.deposits.currencySupport(), choices: PLATFORM_CURRENCIES, updatedAt: s.settings.updatedAt('currencies') },
   });
@@ -419,6 +420,19 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     if (body.enabled && (!body.baseUrl || !hasToken)) throw new AppError(400, 'bepusdt_incomplete', '启用前请填写 API 地址和对接令牌');
     s.settings.set('bepusdt', body, admin(req).id);
     audit(req, 'settings.bepusdt', { type: 'settings', id: 'bepusdt' }, strip(body, 'token'));
+    return settingsView();
+  });
+
+  app.post('/settings/epay', async (req) => {
+    elevated(req);
+    const body = epaySchema.extend({ key: z.string().max(500).optional() }).parse(req.body);
+    if (body.baseUrl && !/^https?:\/\/[^\s/]+/.test(body.baseUrl)) throw new AppError(400, 'invalid_url', '接口地址必须以 http:// 或 https:// 开头');
+    if (body.minAmount > body.maxAmount) throw new AppError(400, 'invalid_limits', '最小金额不能大于最大金额');
+    const hasKey = body.key !== undefined ? body.key !== '' : Boolean(s.settings.secret('epay', 'key'));
+    if (body.enabled && (!body.baseUrl || !body.pid || !hasKey)) throw new AppError(400, 'epay_incomplete', '启用前请填写接口地址、商户 ID 和商户密钥');
+    if (body.enabled && !Object.values(body.rates).some((r) => Number(r) > 0)) throw new AppError(400, 'epay_no_rate', '启用前请至少为一个币种填写汇率');
+    s.settings.set('epay', body, admin(req).id);
+    audit(req, 'settings.epay', { type: 'settings', id: 'epay' }, strip(body, 'key'));
     return settingsView();
   });
 

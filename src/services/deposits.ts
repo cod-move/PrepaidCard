@@ -72,6 +72,21 @@ const toOrder = (r: Row): DepositOrder => ({
   paidBy: r.paid_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
+/** One way to pay that users can pick: a gateway, or one of its sub-methods (e.g. EPay → Alipay). */
+export interface DepositMethod {
+  /** "gateway" or "gateway:method". */
+  id: string;
+  gateway: string;
+  method: string | null;
+  label: string;
+  /** Wallet currencies this method can top up (platform setting ∩ gateway). */
+  currencies: string[];
+  minAmount: number;
+  maxAmount: number;
+  /** Set when the payer pays in another currency (EPay: CNY at a fixed rate per wallet currency). */
+  pay?: { currency: string; rates: Record<string, string> };
+}
+
 /** Max open (unpaid, unexpired) orders per user. */
 const MAX_OPEN_ORDERS = 5;
 
@@ -113,27 +128,85 @@ export class DepositService {
     return g;
   }
 
-  /** The gateway that takes new orders right now, if any. */
+  /**
+   * Gateways taking new orders, in registration order. The mock (dev) gateway only stands in when no
+   * real one is on.
+   */
+  enabledGateways(): PaymentGateway[] {
+    const on = this.gateways.filter((g) => g.enabled());
+    const real = on.filter((g) => g.name !== 'mock');
+    return real.length ? real : on;
+  }
+
+  /** The first gateway taking orders, if any. */
   active(): PaymentGateway | undefined {
-    return this.gateways.find((g) => g.enabled());
+    return this.enabledGateways()[0];
   }
 
-  /** What the user-facing top-up form needs. */
-  options(): { available: boolean; gateway: string | null; label: string | null; currencies: string[]; minAmount: number; maxAmount: number } {
-    const g = this.active();
-    const off = { available: false, gateway: null, label: null, currencies: [], minAmount: 0, maxAmount: 0 };
-    if (!g) return off;
-    const lim = g.limits();
+  /** Every way users can pay right now, in order. */
+  methods(): DepositMethod[] {
     const allowed = this.allowed?.();
-    const currencies = allowed ? allowed.filter((c) => lim.currencies.includes(c)) : lim.currencies;
-    if (!currencies.length) return { ...off, gateway: g.name, label: g.label };
-    return { available: true, gateway: g.name, label: g.label, ...lim, currencies };
+    return this.enabledGateways().flatMap((g) => {
+      const lim = g.limits();
+      const currencies = allowed ? allowed.filter((c) => lim.currencies.includes(c)) : lim.currencies;
+      if (!currencies.length) return [];
+      const subs = g.methods?.() ?? [{ id: '', label: g.label }];
+      const pay = g.payCurrency?.();
+      return subs.map((m) => ({
+        id: m.id ? `${g.name}:${m.id}` : g.name,
+        gateway: g.name,
+        method: m.id || null,
+        label: m.label,
+        currencies,
+        minAmount: lim.minAmount,
+        maxAmount: lim.maxAmount,
+        ...(pay ? { pay } : {}),
+      }));
+    });
   }
 
-  /** For the admin console: the configured top-up currencies and what the active gateway can take. */
-  currencySupport(): { configured: string[]; gateway: string | null; gatewaySupports: string[] } {
-    const g = this.active();
-    return { configured: [...(this.allowed?.() ?? [])], gateway: g?.name ?? null, gatewaySupports: g ? [...g.limits().currencies] : [] };
+  /** What the user-facing top-up form needs. The top-level fields describe the first method. */
+  options(): { available: boolean; gateway: string | null; label: string | null; currencies: string[]; minAmount: number; maxAmount: number; methods: DepositMethod[] } {
+    const methods = this.methods();
+    const first = methods[0];
+    if (!first) {
+      const g = this.active();
+      return { available: false, gateway: g?.name ?? null, label: g?.label ?? null, currencies: [], minAmount: 0, maxAmount: 0, methods };
+    }
+    const currencies = [...new Set(methods.flatMap((m) => m.currencies))];
+    return { available: true, gateway: first.gateway, label: first.label, currencies, minAmount: first.minAmount, maxAmount: first.maxAmount, methods };
+  }
+
+  /** For the admin console: the configured top-up currencies and what the enabled gateways can take. */
+  currencySupport(): { configured: string[]; gateway: string | null; gatewaySupports: string[]; gateways: Array<{ name: string; label: string; currencies: string[] }> } {
+    const on = this.enabledGateways();
+    const gateways = on.map((g) => ({ name: g.name, label: g.label, currencies: [...g.limits().currencies] }));
+    return {
+      configured: [...(this.allowed?.() ?? [])],
+      gateway: on[0]?.name ?? null,
+      gatewaySupports: [...new Set(gateways.flatMap((g) => g.currencies))],
+      gateways,
+    };
+  }
+
+  /** Where the payer's browser comes back to (then sent on to the order page). */
+  returnUrl(gateway: string, orderId: string): string {
+    return `${this.publicBaseUrl}/payments/${gateway}/return/${orderId}`;
+  }
+
+  /**
+   * The payer came back from the gateway. Gateways that sign the return parameters (EPay) get them
+   * processed like a callback, so a lost notification does not leave a paid order pending. Never throws.
+   */
+  handleReturn(gatewayName: string, orderId: string, query: string): string {
+    if (query) {
+      try {
+        this.handleNotification(gatewayName, query);
+      } catch (err) {
+        this.log.warn({ orderId, gateway: gatewayName, err: err instanceof Error ? err.message : String(err) }, 'deposit return not applied');
+      }
+    }
+    return `/#/deposits/${encodeURIComponent(orderId)}`;
   }
 
   notifyUrl(gateway: string): string {
@@ -146,13 +219,18 @@ export class DepositService {
     return { credit, fee, amount: gross };
   }
 
-  /** `credit` is the amount to land in the wallet; the order is for credit + deposit fee. */
-  async create(userId: string, currency: string, credit: number): Promise<DepositOrder> {
-    const g = this.active();
-    if (!g) throw new AppError(503, 'deposit_unavailable', '充值暂未开放');
+  /**
+   * `credit` is the amount to land in the wallet; the order is for credit + deposit fee.
+   * `methodId` picks one of methods(); omitted = the first one that takes the currency.
+   */
+  async create(userId: string, currency: string, credit: number, methodId?: string, payer: { ip?: string; device?: 'pc' | 'mobile' } = {}): Promise<DepositOrder> {
+    const methods = this.methods();
+    if (!methods.length) throw new AppError(503, 'deposit_unavailable', '充值暂未开放');
     const cur = currency.toUpperCase();
-    const lim = this.options();
-    if (!lim.currencies.includes(cur)) throw new AppError(400, 'currency_unsupported', `暂不支持 ${cur} 充值`);
+    const lim = methodId ? methods.find((m) => m.id === methodId) : methods.find((m) => m.currencies.includes(cur));
+    if (methodId && !lim) throw new AppError(400, 'method_unavailable', '该支付方式暂不可用');
+    if (!lim || !lim.currencies.includes(cur)) throw new AppError(400, 'currency_unsupported', `暂不支持 ${cur} 充值`);
+    const g = this.gateway(lim.gateway);
     if (!Number.isSafeInteger(credit) || credit < lim.minAmount || credit > lim.maxAmount) {
       throw new AppError(400, 'amount_out_of_range', '到账金额超出允许范围');
     }
@@ -177,8 +255,11 @@ export class DepositService {
         currency: cur,
         amount,
         notifyUrl: this.notifyUrl(g.name),
-        redirectUrl: `${this.publicBaseUrl}/#/deposits/${id}`,
+        redirectUrl: this.returnUrl(g.name, id),
         description: `${this.appName} 钱包充值`,
+        ...(lim.method ? { method: lim.method } : {}),
+        ...(payer.ip ? { clientIp: payer.ip } : {}),
+        ...(payer.device ? { device: payer.device } : {}),
       });
       this.db
         .prepare(
@@ -234,8 +315,10 @@ export class DepositService {
   handleNotification(gatewayName: string, rawBody: string): string {
     const g = this.gateway(gatewayName);
     const n = g.parseNotification(rawBody, (orderId) => {
-      const row = this.db.prepare('SELECT currency FROM deposit_orders WHERE id = ?').get(orderId) as { currency: string } | undefined;
-      return row?.currency;
+      const row = this.db.prepare('SELECT currency, amount, pay_amount FROM deposit_orders WHERE id = ?').get(orderId) as
+        | { currency: string; amount: number; pay_amount: string | null }
+        | undefined;
+      return row ? { currency: row.currency, amount: Number(row.amount), payAmount: row.pay_amount } : undefined;
     });
     const row = this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(n.orderId) as Row | undefined;
     if (!row || row.gateway !== g.name) throw new AppError(404, 'order_not_found', 'Unknown deposit order');
@@ -249,7 +332,7 @@ export class DepositService {
         this.log.warn({ orderId: row.id, expected: row.amount, got: n.amount }, 'deposit callback amount mismatch');
         throw new AppError(409, 'amount_mismatch', 'Paid amount does not match the order');
       }
-      this.markPaid(row.id, { txId: n.txId, payAmount: n.payAmount, paidBy: 'gateway' });
+      this.markPaid(row.id, { txId: n.txId, payAmount: n.payAmount, paidBy: 'gateway', providerTradeId: n.providerTradeId || null });
       this.log.info({ orderId: row.id, txId: n.txId }, 'deposit paid');
     } else if (n.status === 'EXPIRED') {
       this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status IN ('CREATING', 'PENDING')`).run(nowIso(), row.id);
@@ -261,7 +344,7 @@ export class DepositService {
    * Credit the order (idempotent). Used by the verified gateway callback, the dev simulator, and
    * admins confirming a payment manually (paidBy = admin id).
    */
-  markPaid(id: string, info: { txId?: string | null; payAmount?: string | null; paidBy: string }): { order: DepositOrder; deposit: DepositResult } {
+  markPaid(id: string, info: { txId?: string | null; payAmount?: string | null; paidBy: string; providerTradeId?: string | null }): { order: DepositOrder; deposit: DepositResult } {
     const deposit = transaction(this.db, () => {
       const row = this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(id) as Row | undefined;
       if (!row) throw notFound('Deposit order');
@@ -269,8 +352,11 @@ export class DepositService {
       // is credited — a verified callback means the money arrived.
       if (row.status !== 'PAID') {
         this.db
-          .prepare(`UPDATE deposit_orders SET status = 'PAID', tx_id = COALESCE(?, tx_id), pay_amount = COALESCE(?, pay_amount), paid_at = ?, paid_by = ?, updated_at = ? WHERE id = ?`)
-          .run(info.txId ?? null, info.payAmount ?? null, nowIso(), info.paidBy, nowIso(), id);
+          .prepare(
+            `UPDATE deposit_orders SET status = 'PAID', tx_id = COALESCE(?, tx_id), pay_amount = COALESCE(?, pay_amount),
+                    provider_trade_id = COALESCE(NULLIF(provider_trade_id, ''), ?), paid_at = ?, paid_by = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(info.txId ?? null, info.payAmount ?? null, info.providerTradeId ?? null, nowIso(), info.paidBy, nowIso(), id);
       }
       return this.wallet.depositInTransaction(row.user_id, row.currency, Number(row.amount), `deposit:${row.id}`, row.fee === null ? undefined : Number(row.fee));
     });

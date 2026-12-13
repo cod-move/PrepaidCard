@@ -19,6 +19,7 @@ import {
   type CreatePaymentInput,
   type GatewayLimits,
   type GatewayNotification,
+  type NotifiedOrder,
   type PaymentGateway,
 } from './types.ts';
 
@@ -109,7 +110,7 @@ export class BepusdtGateway implements PaymentGateway {
     };
   }
 
-  parseNotification(rawBody: string, currencyOf: (orderId: string) => string | undefined): GatewayNotification {
+  parseNotification(rawBody: string, orderOf: (orderId: string) => NotifiedOrder | undefined): GatewayNotification {
     const c = this.config();
     if (!c.apiToken) throw new WebhookVerificationError('BEpusdt token not configured');
     let body: Record<string, unknown>;
@@ -125,7 +126,7 @@ export class BepusdtGateway implements PaymentGateway {
 
     const orderId = String(body.order_id ?? '');
     const status = Number(body.status);
-    const cur = currencyOf(orderId);
+    const cur = orderOf(orderId)?.currency;
     const paid = typeof body.amount === 'number' || typeof body.amount === 'string' ? Number(body.amount) : NaN;
     return {
       orderId,

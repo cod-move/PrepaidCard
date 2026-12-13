@@ -96,13 +96,25 @@ export function buildServer(opts: ServerOptions): FastifyInstance {
     rawBody(ra);
     registerRemoteAuthRoutes(ra, services);
   }, { prefix: '/remote-auth' });
-  // Payment gateway callbacks (e.g. BEpusdt). Authenticated by the gateway's signature, not a session.
+  // Payment gateway callbacks (BEpusdt: JSON POST; EPay: GET query or form POST). Authenticated by
+  // the gateway's signature, not a session.
   app.register(async (pay) => {
     rawBody(pay);
+    const query = (url: string) => (url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
     pay.post('/:gateway/notify', async (req, reply) => {
       const { gateway } = req.params as { gateway: string };
       const ack = services.deposits.handleNotification(gateway, String(req.body ?? ''));
       return reply.type('text/plain; charset=utf-8').send(ack);
+    });
+    pay.get('/:gateway/notify', async (req, reply) => {
+      const { gateway } = req.params as { gateway: string };
+      const ack = services.deposits.handleNotification(gateway, query(req.url));
+      return reply.type('text/plain; charset=utf-8').send(ack);
+    });
+    // The payer's browser back from the gateway's cashier: apply signed results, then show the order.
+    pay.get('/:gateway/return/:id', async (req, reply) => {
+      const { gateway, id } = req.params as { gateway: string; id: string };
+      return reply.redirect(services.deposits.handleReturn(gateway, id, query(req.url)), 302);
     });
   }, { prefix: '/payments' });
 

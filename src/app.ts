@@ -12,6 +12,7 @@ import type { CardIssuingProvider } from './providers/types.ts';
 import { RateLimiter } from './security/rateLimit.ts';
 import { SecretBox } from './security/secretBox.ts';
 import { BepusdtGateway } from './payments/bepusdt.ts';
+import { EpayGateway } from './payments/epay.ts';
 import { MockGateway } from './payments/mock.ts';
 import type { PaymentGateway } from './payments/types.ts';
 import { AdminService } from './services/admin.ts';
@@ -116,7 +117,8 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
   const admin = new AdminService(db, wallet);
   const gateways: PaymentGateway[] = [
     new BepusdtGateway(() => ({ ...settings.get('bepusdt'), apiToken: settings.secret('bepusdt', 'token') })),
-    // Register more gateways here; the first enabled one takes new orders.
+    new EpayGateway(() => ({ ...settings.get('epay'), merchantKey: settings.secret('epay', 'key') })),
+    // Register more gateways here; users choose between the enabled ones.
     ...(o.enableDevTools ? [new MockGateway()] : []),
   ];
   // Top-up currencies: the platform setting; before it was first saved, the ones picked in the BEpusdt settings.

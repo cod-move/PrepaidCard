@@ -205,6 +205,8 @@ button, input, select { font: inherit; color: inherit; }
 .form-error:empty { display: none; }
 .fields-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 @media (max-width: 520px) { .fields-2 { grid-template-columns: 1fr; } }
+.fields-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 14px; }
+@media (max-width: 520px) { .fields-3 { grid-template-columns: 1fr 1fr; } }
 
 .segmented { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 4px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
 .segmented label { position: relative; cursor: pointer; }

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import type { TransactionEvent } from '../src/domain/types.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
@@ -70,10 +70,10 @@ async function setup(opts: { deposit?: number; fundingMode?: 'WALLET' | 'PREFUND
   return { user, card: res.json() };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   mock = new MockAdapter();
-  const db = openDatabase(':memory:');
-  app = buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
+  const db = await testDb();
+  app = await buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
 });
 
 describe('WALLET card issuing', () => {
@@ -123,8 +123,8 @@ describe('real-time authorization', () => {
 
   it('rejects unauthenticated requests with 401 when a secret is configured', async () => {
     mock = new MockAdapter({ webhookSecret: 's3cret' });
-    const db = openDatabase(':memory:');
-    app = buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
+    const db = await testDb();
+    app = await buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
     const res = await app.inject({ method: 'POST', url: '/remote-auth/mock', payload: '{}', headers: { 'content-type': 'application/json' } });
     assert.equal(res.statusCode, 401);
     assert.equal(res.json().approved, false);

@@ -117,12 +117,16 @@ export class ChannelService {
     this.opts = opts;
     this.envNames = new Set(registry.names());
     this.envDefault = registry.defaultNameOf();
-    this.load();
+  }
+
+  /** Registers the channels saved in the database. Call once at startup. */
+  init(): Promise<void> {
+    return this.load();
   }
 
   /** Register admin channels and apply enabled flags + the default chosen in the admin console. */
-  private load(): void {
-    for (const row of this.rows()) {
+  private async load(): Promise<void> {
+    for (const row of await this.rows()) {
       if (this.envNames.has(row.name)) continue; // env wins on a name clash
       try {
         this.registry.set(this.build(row.type, row.name, this.openConfig(row)));
@@ -131,23 +135,23 @@ export class ChannelService {
         this.buildErrors.set(row.name, err instanceof Error ? err.message : String(err));
       }
     }
-    for (const st of this.db.prepare('SELECT * FROM channel_state').all() as unknown as StateRow[]) {
+    for (const st of await this.db.prepare('SELECT * FROM channel_state').all() as unknown as StateRow[]) {
       if (!this.registry.has(st.name)) continue;
       this.registry.setEnabled(st.name, Boolean(st.enabled));
       if (st.single_use !== null) this.registry.setSingleUse(st.name, Boolean(st.single_use));
     }
-    const chosen = this.settings.get('channels').defaultChannel;
+    const chosen = (this.settings.get('channels')).defaultChannel;
     if (chosen && this.registry.issuable(chosen)) this.registry.setDefault(chosen);
   }
 
-  list(): ChannelView[] {
-    const rows = new Map(this.rows().map((r) => [r.name, r]));
+  async list(): Promise<ChannelView[]> {
+    const rows = new Map((await this.rows()).map((r) => [r.name, r]));
     const names = [...new Set([...this.registry.names(), ...rows.keys()])];
-    return names.map((n) => this.view(n, rows.get(n))).sort((a, b) => a.sortOrder - b.sortOrder || Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
+    return (await Promise.all(names.map((n) => this.view(n, rows.get(n))))).sort((a, b) => a.sortOrder - b.sortOrder || Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
   }
 
-  get(name: string): ChannelView {
-    const row = this.row(name);
+  async get(name: string): Promise<ChannelView> {
+    const row = await this.row(name);
     if (!row && !this.registry.has(name)) throw notFound('Channel');
     return this.view(name, row);
   }
@@ -157,20 +161,20 @@ export class ChannelService {
     return this.registry.names().filter((n) => this.registry.issuable(n));
   }
 
-  displayName(name: string): string {
-    return this.state(name)?.display_name || this.row(name)?.display_name || name;
+  async displayName(name: string): Promise<string> {
+    return (await this.state(name))?.display_name || (await this.row(name))?.display_name || name;
   }
 
-  create(input: { name: string; type: ChannelType; displayName: string; config: Record<string, unknown> }): ChannelView {
+  async create(input: { name: string; type: ChannelType; displayName: string; config: Record<string, unknown> }): Promise<ChannelView> {
     const name = channelName.parse(input.name);
-    if (this.registry.has(name) || this.row(name)) throw conflict('channel_exists', `渠道标识 ${name} 已存在`);
+    if (this.registry.has(name) || await this.row(name)) throw conflict('channel_exists', `渠道标识 ${name} 已存在`);
     const config = this.prepareConfig(input.type, input.config, undefined);
     const adapter = this.build(input.type, name, config);
     const now = nowIso();
-    this.db
+    await this.db
       .prepare('INSERT INTO channels (name, type, display_name, config_sealed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(name, input.type, input.displayName, this.box.seal(JSON.stringify(config)), now, now);
-    this.saveState(name, { display_name: input.displayName });
+    await this.saveState(name, { display_name: input.displayName });
     this.registry.set(adapter);
     this.registry.setEnabled(name, true);
     return this.get(name);
@@ -180,8 +184,8 @@ export class ChannelService {
    * Change a channel. Secret fields left empty keep their stored value. Env channels accept only
    * displayName, sortOrder and singleUse.
    */
-  update(name: string, input: { displayName?: string; config?: Record<string, unknown>; sortOrder?: number; singleUse?: boolean }): ChannelView {
-    const row = this.row(name);
+  async update(name: string, input: { displayName?: string; config?: Record<string, unknown>; sortOrder?: number; singleUse?: boolean }): Promise<ChannelView> {
+    const row = await this.row(name);
     if (!row) {
       if (!this.registry.has(name)) throw notFound('Channel');
       if (input.config) throw new AppError(400, 'channel_env_readonly', '该渠道由环境变量配置，请修改服务器环境变量');
@@ -189,15 +193,15 @@ export class ChannelService {
     if (row && input.config) {
       const config = this.prepareConfig(row.type, input.config, this.openConfig(row));
       const adapter = this.build(row.type, name, config);
-      this.db.prepare('UPDATE channels SET config_sealed = ?, updated_at = ? WHERE name = ?').run(this.box.seal(JSON.stringify(config)), nowIso(), name);
+      await this.db.prepare('UPDATE channels SET config_sealed = ?, updated_at = ? WHERE name = ?').run(this.box.seal(JSON.stringify(config)), nowIso(), name);
       this.registry.set(adapter);
       this.buildErrors.delete(name);
     }
-    if (row && input.displayName) this.db.prepare('UPDATE channels SET display_name = ?, updated_at = ? WHERE name = ?').run(input.displayName, nowIso(), name);
+    if (row && input.displayName) await this.db.prepare('UPDATE channels SET display_name = ?, updated_at = ? WHERE name = ?').run(input.displayName, nowIso(), name);
     if (input.singleUse && this.registry.has(name) && !this.registry.get(name).supportsSingleUse) {
       throw new AppError(400, 'single_use_unsupported', '该渠道不支持一次性卡');
     }
-    this.saveState(name, {
+    await this.saveState(name, {
       ...(input.displayName ? { display_name: input.displayName } : {}),
       ...(input.sortOrder !== undefined ? { sort_order: input.sortOrder } : {}),
       ...(input.singleUse !== undefined ? { single_use: input.singleUse ? 1 : 0 } : {}),
@@ -206,30 +210,30 @@ export class ChannelService {
     return this.get(name);
   }
 
-  setEnabled(name: string, enabled: boolean): ChannelView {
+  async setEnabled(name: string, enabled: boolean): Promise<ChannelView> {
     if (!this.registry.has(name)) throw notFound('Channel');
     if (!enabled && this.registry.defaultNameOf() === name) throw conflict('channel_is_default', '默认渠道不能停用，请先把其他渠道设为默认');
-    this.saveState(name, { enabled: enabled ? 1 : 0 });
+    await this.saveState(name, { enabled: enabled ? 1 : 0 });
     this.registry.setEnabled(name, enabled);
     return this.get(name);
   }
 
-  setDefault(name: string): ChannelView {
+  async setDefault(name: string): Promise<ChannelView> {
     if (!this.registry.issuable(name)) throw conflict('channel_unavailable', '只能把已启用的渠道设为默认');
     this.registry.setDefault(name);
-    this.settings.set('channels', { defaultChannel: name }, null);
+    await this.settings.set('channels', { defaultChannel: name }, null);
     return this.get(name);
   }
 
   /** Delete an admin channel that was never used. Used channels can only be disabled. */
-  remove(name: string): void {
-    const row = this.row(name);
+  async remove(name: string): Promise<void> {
+    const row = await this.row(name);
     if (!row) throw this.registry.has(name) ? new AppError(400, 'channel_env_readonly', '环境变量配置的渠道不能在后台删除') : notFound('Channel');
-    const u = this.usage(name);
+    const u = await this.usage(name);
     if (u.cardholders || u.cards || u.products) throw conflict('channel_in_use', '渠道已有持卡人、卡片或卡产品，只能停用，不能删除');
     if (this.registry.defaultNameOf() === name) throw conflict('channel_is_default', '默认渠道不能删除');
-    this.db.prepare('DELETE FROM channels WHERE name = ?').run(name);
-    this.db.prepare('DELETE FROM channel_state WHERE name = ?').run(name);
+    await this.db.prepare('DELETE FROM channels WHERE name = ?').run(name);
+    await this.db.prepare('DELETE FROM channel_state WHERE name = ?').run(name);
     if (this.registry.has(name)) this.registry.remove(name);
     this.buildErrors.delete(name);
   }
@@ -289,8 +293,8 @@ export class ChannelService {
     return out;
   }
 
-  private view(name: string, row: ChannelRow | undefined): ChannelView {
-    const st = this.state(name);
+  private async view(name: string, row: ChannelRow | undefined): Promise<ChannelView> {
+    const st = await this.state(name);
     const p = this.registry.has(name) ? this.registry.get(name) : undefined;
     let config: Record<string, unknown> | null = null;
     if (row) {
@@ -312,18 +316,18 @@ export class ChannelService {
       webhookUrl: `${this.opts.publicBaseUrl ?? ''}/webhooks/${name}`,
       remoteAuthUrl: `${this.opts.publicBaseUrl ?? ''}/remote-auth/${name}`,
       config,
-      usage: this.usage(name),
+      usage: await this.usage(name),
       updatedAt: row?.updated_at ?? st?.updated_at ?? null,
     };
   }
 
-  usage(name: string): { cardholders: number; cards: number; products: number } {
-    const n = (sql: string) => Number((this.db.prepare(sql).get(name) as { n: number }).n);
+  async usage(name: string): Promise<{ cardholders: number; cards: number; products: number }> {
+    const n = async (sql: string) => Number((await this.db.prepare(sql).get(name) as { n: number }).n);
     return {
-      cardholders: n('SELECT COUNT(*) AS n FROM cardholders WHERE provider = ?'),
-      cards: n('SELECT COUNT(*) AS n FROM cards WHERE provider = ? AND deleted_at IS NULL'),
+      cardholders: await n('SELECT COUNT(*) AS n FROM cardholders WHERE provider = ?'),
+      cards: await n('SELECT COUNT(*) AS n FROM cards WHERE provider = ? AND deleted_at IS NULL'),
       // Products without a channel issue on the default one.
-      products: Number((this.db.prepare('SELECT COUNT(*) AS n FROM card_products WHERE provider = ? OR (provider IS NULL AND ? = ?)').get(name, name, this.registry.defaultNameOf()) as { n: number }).n),
+      products: Number((await this.db.prepare('SELECT COUNT(*) AS n FROM card_products WHERE provider = ? OR (provider IS NULL AND ? = ?)').get(name, name, this.registry.defaultNameOf()) as { n: number }).n),
     };
   }
 
@@ -337,22 +341,22 @@ export class ChannelService {
     return this.envDefault;
   }
 
-  private rows(): ChannelRow[] {
-    return this.db.prepare('SELECT * FROM channels ORDER BY created_at').all() as unknown as ChannelRow[];
+  private async rows(): Promise<ChannelRow[]> {
+    return await this.db.prepare('SELECT * FROM channels ORDER BY created_at').all() as unknown as ChannelRow[];
   }
 
-  private row(name: string): ChannelRow | undefined {
-    return this.db.prepare('SELECT * FROM channels WHERE name = ?').get(name) as ChannelRow | undefined;
+  private async row(name: string): Promise<ChannelRow | undefined> {
+    return await this.db.prepare('SELECT * FROM channels WHERE name = ?').get(name) as ChannelRow | undefined;
   }
 
-  private state(name: string): StateRow | undefined {
-    return this.db.prepare('SELECT * FROM channel_state WHERE name = ?').get(name) as StateRow | undefined;
+  private async state(name: string): Promise<StateRow | undefined> {
+    return await this.db.prepare('SELECT * FROM channel_state WHERE name = ?').get(name) as StateRow | undefined;
   }
 
-  private saveState(name: string, patch: Partial<Pick<StateRow, 'enabled' | 'display_name' | 'sort_order' | 'single_use'>>): void {
-    const cur = this.state(name);
+  private async saveState(name: string, patch: Partial<Pick<StateRow, 'enabled' | 'display_name' | 'sort_order' | 'single_use'>>): Promise<void> {
+    const cur = await this.state(name);
     const next = { enabled: cur?.enabled ?? 1, display_name: cur?.display_name ?? null, sort_order: cur?.sort_order ?? 0, single_use: cur?.single_use ?? null, ...patch };
-    this.db
+    await this.db
       .prepare(
         `INSERT INTO channel_state (name, enabled, display_name, sort_order, single_use, updated_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled, display_name = excluded.display_name, sort_order = excluded.sort_order,

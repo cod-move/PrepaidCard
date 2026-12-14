@@ -127,42 +127,42 @@ export class FeeService {
 
   // ---------------- products ----------------
 
-  listProducts(opts: { enabledOnly?: boolean } = {}): CardProduct[] {
-    const rows = this.db
+  async listProducts(opts: { enabledOnly?: boolean } = {}): Promise<CardProduct[]> {
+    const rows = await this.db
       .prepare(`SELECT * FROM card_products ${opts.enabledOnly ? 'WHERE enabled = 1' : ''} ORDER BY sort_order, created_at`)
       .all() as unknown as ProductRow[];
     return rows.map(toProduct);
   }
 
-  getProduct(id: string): CardProduct {
-    const row = this.db.prepare('SELECT * FROM card_products WHERE id = ?').get(id) as ProductRow | undefined;
+  async getProduct(id: string): Promise<CardProduct> {
+    const row = await this.db.prepare('SELECT * FROM card_products WHERE id = ?').get(id) as ProductRow | undefined;
     if (!row) throw notFound('Card product');
     return toProduct(row);
   }
 
   /** cardTypes / limits / requireKyc left undefined keep the current value on update (ALL / none / false on create). */
-  saveProduct(input: {
+  async saveProduct(input: {
     id?: string; name: string; description?: string | null; bin?: string | null; provider?: string | null; enabled?: boolean; sortOrder?: number;
     cardTypes?: ProductCardTypes; limits?: ProductLimits; requireKyc?: boolean;
-  }): CardProduct {
+  }): Promise<CardProduct> {
     if (input.bin && !/^\d{6}(\d{2})?$/.test(input.bin)) throw new AppError(400, 'invalid_bin', 'BIN 必须是 6 位或 8 位数字');
     if (input.cardTypes && !CARD_TYPES.includes(input.cardTypes)) throw new AppError(400, 'invalid_card_types', '卡类型无效');
     checkRange(input.limits?.regular, '普通卡');
     checkRange(input.limits?.singleUse, '一次性卡');
     const now = nowIso();
-    const cur = input.id ? this.getProduct(input.id) : null;
+    const cur = input.id ? await this.getProduct(input.id) : null;
     const cardTypes = input.cardTypes ?? cur?.cardTypes ?? 'ALL';
     const limits = input.limits ?? cur?.limits ?? {};
     const limitsJson = Object.keys(limits).length ? JSON.stringify(limits) : null;
     const requireKyc = (input.requireKyc ?? cur?.requireKyc ?? false) ? 1 : 0;
     if (cur) {
-      this.db
+      await this.db
         .prepare('UPDATE card_products SET name = ?, description = ?, bin = ?, provider = ?, enabled = ?, sort_order = ?, card_types = ?, limits_json = ?, require_kyc = ?, updated_at = ? WHERE id = ?')
         .run(input.name, input.description ?? null, input.bin || null, input.provider ?? null, input.enabled === false ? 0 : 1, input.sortOrder ?? 0, cardTypes, limitsJson, requireKyc, now, cur.id);
       return this.getProduct(cur.id);
     }
     const id = randomUUID();
-    this.db
+    await this.db
       .prepare(
         `INSERT INTO card_products (id, name, description, bin, provider, enabled, sort_order, card_types, limits_json, require_kyc, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -173,19 +173,19 @@ export class FeeService {
 
   // ---------------- rules ----------------
 
-  listRules(filter: { kind?: FeeKind; userId?: string | null } = {}): FeeRule[] {
+  async listRules(filter: { kind?: FeeKind; userId?: string | null } = {}): Promise<FeeRule[]> {
     const where: string[] = [];
     const args: (string | null)[] = [];
     if (filter.kind) { where.push('kind = ?'); args.push(filter.kind); }
     if (filter.userId === null) where.push('user_id IS NULL');
     else if (filter.userId) { where.push('user_id = ?'); args.push(filter.userId); }
-    const rows = this.db
+    const rows = await this.db
       .prepare(`SELECT * FROM fee_rules ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY kind, user_id, product_id, currency`)
       .all(...args) as unknown as RuleRow[];
     return rows.map(toRule);
   }
 
-  upsertRule(input: UpsertRuleInput): FeeRule {
+  async upsertRule(input: UpsertRuleInput): Promise<FeeRule> {
     const productId = input.productId || null;
     const currency = input.currency ? input.currency.toUpperCase() : null;
     const userId = input.userId || null;
@@ -195,41 +195,41 @@ export class FeeService {
     if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) throw new AppError(400, 'invalid_fee', '费率必须在 0–10000 bps 之间');
     if (isIssue(input.kind) && fixed > 0 && !currency) throw new AppError(400, 'invalid_fee', '开卡费需指定币种');
     if (input.kind === 'FX' && fixed > 0) throw new AppError(400, 'invalid_fee', '换汇费只支持按比例收取');
-    if (productId) this.getProduct(productId);
+    if (productId) await this.getProduct(productId);
     if (input.kind === 'DEPOSIT' && productId) throw new AppError(400, 'invalid_fee', '充值进入钱包，不区分卡产品，充值手续费不能按卡产品设置');
 
-    const existing = this.db
+    const existing = await this.db
       .prepare(
-        `SELECT id FROM fee_rules WHERE kind = ? AND IFNULL(product_id, '') = ? AND IFNULL(currency, '') = ? AND IFNULL(user_id, '') = ?`,
+        `SELECT id FROM fee_rules WHERE kind = ? AND COALESCE(product_id, '') = ? AND COALESCE(currency, '') = ? AND COALESCE(user_id, '') = ?`,
       )
       .get(input.kind, productId ?? '', currency ?? '', userId ?? '') as { id: string } | undefined;
     const now = nowIso();
     if (existing) {
-      this.db.prepare('UPDATE fee_rules SET fixed_amount = ?, rate_bps = ?, updated_at = ? WHERE id = ?').run(fixed, bps, now, existing.id);
+      await this.db.prepare('UPDATE fee_rules SET fixed_amount = ?, rate_bps = ?, updated_at = ? WHERE id = ?').run(fixed, bps, now, existing.id);
       return this.getRule(existing.id);
     }
     const id = randomUUID();
-    this.db
+    await this.db
       .prepare('INSERT INTO fee_rules (id, kind, product_id, currency, user_id, fixed_amount, rate_bps, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, input.kind, productId, currency, userId, fixed, bps, now, now);
     return this.getRule(id);
   }
 
-  deleteRule(id: string): FeeRule {
-    const rule = this.getRule(id);
-    this.db.prepare('DELETE FROM fee_rules WHERE id = ?').run(id);
+  async deleteRule(id: string): Promise<FeeRule> {
+    const rule = await this.getRule(id);
+    await this.db.prepare('DELETE FROM fee_rules WHERE id = ?').run(id);
     return rule;
   }
 
-  getRule(id: string): FeeRule {
-    const row = this.db.prepare('SELECT * FROM fee_rules WHERE id = ?').get(id) as RuleRow | undefined;
+  async getRule(id: string): Promise<FeeRule> {
+    const row = await this.db.prepare('SELECT * FROM fee_rules WHERE id = ?').get(id) as RuleRow | undefined;
     if (!row) throw notFound('Fee rule');
     return toRule(row);
   }
 
   /** Most specific rule for the context, or undefined. */
-  resolve(kind: FeeKind, ctx: { userId?: string; productId?: string | null; currency?: string }): FeeRule | undefined {
-    const row = this.db
+  async resolve(kind: FeeKind, ctx: { userId?: string; productId?: string | null; currency?: string }): Promise<FeeRule | undefined> {
+    const row = await this.db
       .prepare(
         `SELECT * FROM fee_rules
          WHERE kind = ?
@@ -247,14 +247,14 @@ export class FeeService {
     return rule;
   }
 
-  issueFee(userId: string, productId: string | null, currency: string, singleUse = false): number {
+  async issueFee(userId: string, productId: string | null, currency: string, singleUse = false): Promise<number> {
     const ctx = { userId, productId, currency };
-    const rule = (singleUse ? this.resolve('ISSUE_SINGLE_USE', ctx) : undefined) ?? this.resolve('ISSUE', ctx);
+    const rule = (singleUse ? await this.resolve('ISSUE_SINGLE_USE', ctx) : undefined) ?? await this.resolve('ISSUE', ctx);
     return computeFee(0, rule);
   }
 
-  depositFee(userId: string, currency: string, amount: number): { fee: number; rule?: FeeRule } {
-    const rule = this.resolve('DEPOSIT', { userId, currency });
+  async depositFee(userId: string, currency: string, amount: number): Promise<{ fee: number; rule?: FeeRule }> {
+    const rule = await this.resolve('DEPOSIT', { userId, currency });
     return { fee: Math.min(computeFee(amount, rule), amount), rule };
   }
 
@@ -262,8 +262,8 @@ export class FeeService {
    * What the user must pay so that `credit` lands in the wallet after the deposit fee: the smallest
    * gross with gross - fee(gross) >= credit.
    */
-  depositQuote(userId: string, currency: string, credit: number): { gross: number; fee: number } {
-    const rule = this.resolve('DEPOSIT', { userId, currency });
+  async depositQuote(userId: string, currency: string, credit: number): Promise<{ gross: number; fee: number }> {
+    const rule = await this.resolve('DEPOSIT', { userId, currency });
     if (!rule || (!rule.fixedAmount && !rule.rateBps)) return { gross: credit, fee: 0 };
     if (rule.rateBps >= 10_000) throw new AppError(400, 'invalid_fee', '充值手续费率配置异常，请联系客服');
     const net = (g: number) => g - Math.min(computeFee(g, rule), g);
@@ -274,14 +274,14 @@ export class FeeService {
   }
 
   /** FX fee rate in bps for paying a merchant in `merchantCurrency` with a `cardCurrency` card of `productId`. */
-  fxRateBps(userId: string, productId: string | null, cardCurrency: string, merchantCurrency: string | undefined): number | null {
+  async fxRateBps(userId: string, productId: string | null, cardCurrency: string, merchantCurrency: string | undefined): Promise<number | null> {
     if (!merchantCurrency || merchantCurrency.toUpperCase() === cardCurrency.toUpperCase()) return null;
-    return this.resolve('FX', { userId, productId, currency: merchantCurrency })?.rateBps ?? 0;
+    return (await this.resolve('FX', { userId, productId, currency: merchantCurrency }))?.rateBps ?? 0;
   }
 
   /** A product's own (platform-wide, not per-user) fee overrides; null = falls back to the defaults. */
-  productFees(productId: string): { issueFee: Money | null; singleUseIssueFee: Money | null; fxRateBps: number | null } {
-    const own = this.listRules({ userId: null }).filter((r) => r.productId === productId);
+  async productFees(productId: string): Promise<{ issueFee: Money | null; singleUseIssueFee: Money | null; fxRateBps: number | null }> {
+    const own = (await this.listRules({ userId: null })).filter((r) => r.productId === productId);
     const money = (kind: FeeKind) => {
       const r = own.find((r) => r.kind === kind && r.currency);
       return r ? { currency: r.currency!, amount: r.fixedAmount } : null;
@@ -294,48 +294,48 @@ export class FeeService {
    * Set or clear a product's overrides in one go. `undefined` leaves a fee as is; `null` removes the
    * override so the product falls back to the platform default.
    */
-  setProductFees(productId: string, fees: { issueFee?: Money | null; singleUseIssueFee?: Money | null; fxRateBps?: number | null }): void {
-    this.getProduct(productId);
-    const own = () => this.listRules({ userId: null }).filter((r) => r.productId === productId);
-    const setIssue = (kind: FeeKind, fee: Money | null | undefined) => {
+  async setProductFees(productId: string, fees: { issueFee?: Money | null; singleUseIssueFee?: Money | null; fxRateBps?: number | null }): Promise<void> {
+    await this.getProduct(productId);
+    const own = async () => (await this.listRules({ userId: null })).filter((r) => r.productId === productId);
+    const setIssue = async (kind: FeeKind, fee: Money | null | undefined) => {
       if (fee === undefined) return;
-      for (const r of own().filter((r) => r.kind === kind)) this.deleteRule(r.id);
-      if (fee) this.upsertRule({ kind, productId, currency: fee.currency, fixedAmount: fee.amount });
+      for (const r of (await own()).filter((r) => r.kind === kind)) await this.deleteRule(r.id);
+      if (fee) await this.upsertRule({ kind, productId, currency: fee.currency, fixedAmount: fee.amount });
     };
-    setIssue('ISSUE', fees.issueFee);
-    setIssue('ISSUE_SINGLE_USE', fees.singleUseIssueFee);
+    await setIssue('ISSUE', fees.issueFee);
+    await setIssue('ISSUE_SINGLE_USE', fees.singleUseIssueFee);
     if (fees.fxRateBps !== undefined) {
-      const generic = own().find((r) => r.kind === 'FX' && !r.currency);
-      if (fees.fxRateBps === null) { if (generic) this.deleteRule(generic.id); }
-      else this.upsertRule({ kind: 'FX', productId, rateBps: fees.fxRateBps });
+      const generic = (await own()).find((r) => r.kind === 'FX' && !r.currency);
+      if (fees.fxRateBps === null) { if (generic) await this.deleteRule(generic.id); }
+      else await this.upsertRule({ kind: 'FX', productId, rateBps: fees.fxRateBps });
     }
   }
 
   /** User-facing price list. `available` hides products whose channel cannot issue right now. */
-  pricing(userId: string, currency: string, available: (p: CardProduct) => boolean = () => true) {
-    const products = this.listProducts({ enabledOnly: true })
+  async pricing(userId: string, currency: string, available: (p: CardProduct) => boolean = () => true) {
+    const products = await Promise.all((await this.listProducts({ enabledOnly: true }))
       .filter(available)
-      .map((p) => ({
+      .map(async (p) => ({
         id: p.id, name: p.name, description: p.description, bin: p.bin, provider: p.provider, sortOrder: p.sortOrder, cardTypes: p.cardTypes, requireKyc: p.requireKyc,
-        issueFee: this.issueFee(userId, p.id, currency),
-        singleUseIssueFee: this.issueFee(userId, p.id, currency, true),
-        fxBps: this.resolve('FX', { userId, productId: p.id, currency: '___' })?.rateBps ?? 0,
+        issueFee: await this.issueFee(userId, p.id, currency),
+        singleUseIssueFee: await this.issueFee(userId, p.id, currency, true),
+        fxBps: (await this.resolve('FX', { userId, productId: p.id, currency: '___' }))?.rateBps ?? 0,
         /** The product has its own FX rule, so the per-currency defaults do not apply to it. */
-        fxOwn: this.resolve('FX', { userId, productId: p.id, currency: '___' })?.productId === p.id,
-      }));
-    const dep = this.resolve('DEPOSIT', { userId, currency });
-    const fxRules = this.db
+        fxOwn: (await this.resolve('FX', { userId, productId: p.id, currency: '___' }))?.productId === p.id,
+      })));
+    const dep = await this.resolve('DEPOSIT', { userId, currency });
+    const fxRules = await this.db
       .prepare(`SELECT DISTINCT currency FROM fee_rules WHERE kind = 'FX' AND currency IS NOT NULL AND (user_id IS NULL OR user_id = ?)`)
       .all(userId) as Array<{ currency: string }>;
     return {
       currency,
       products,
-      defaultIssueFee: this.issueFee(userId, null, currency),
-      defaultSingleUseIssueFee: this.issueFee(userId, null, currency, true),
+      defaultIssueFee: await this.issueFee(userId, null, currency),
+      defaultSingleUseIssueFee: await this.issueFee(userId, null, currency, true),
       deposit: { rateBps: dep?.rateBps ?? 0, fixedAmount: dep?.fixedAmount ?? 0 },
       fx: {
-        defaultBps: this.resolve('FX', { userId, currency: '___' })?.rateBps ?? 0,
-        byCurrency: Object.fromEntries(fxRules.map((r) => [r.currency, this.resolve('FX', { userId, currency: r.currency })?.rateBps ?? 0])),
+        defaultBps: (await this.resolve('FX', { userId, currency: '___' }))?.rateBps ?? 0,
+        byCurrency: Object.fromEntries(await Promise.all(fxRules.map(async (r) => [r.currency, (await this.resolve('FX', { userId, currency: r.currency }))?.rateBps ?? 0] as const))),
       },
     };
   }

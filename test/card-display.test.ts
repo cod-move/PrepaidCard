@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices, type Services } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
@@ -16,14 +16,14 @@ let app: FastifyInstance;
 let services: Services;
 let mock: MockAdapter;
 
-function setup(secureFrame: boolean, initialCardholderStatus?: 'PENDING', cardholderPolicy?: 'AUTO' | 'DELEGATE' | 'INDIVIDUAL') {
-  const db = openDatabase(':memory:');
+async function setup(secureFrame: boolean, initialCardholderStatus?: 'PENDING', cardholderPolicy?: 'AUTO' | 'DELEGATE' | 'INDIVIDUAL') {
+  const db = await testDb();
   mock = new MockAdapter({ secureFrame, initialCardholderStatus, cardholderPolicy });
-  app = buildServer({
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([mock], 'mock'), undefined, { enableDevTools: true })),
+    services: async () => (services = await buildServices(db, new ProviderRegistry([mock], 'mock'), undefined, { enableDevTools: true })),
   });
 }
 
@@ -44,20 +44,20 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 
-const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+const lastMail = async (to: string) => (await services.mailer.list({ to, limit: 1 }))[0]!;
 
 async function signedUp(): Promise<{ c: Client; email: string }> {
   const c = client();
   const email = `${randomUUID()}@example.com`;
   assert.equal((await c('POST', '/auth/register', { email, password: 'passw0rd!' })).statusCode, 201);
-  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1];
+  const token = /token=([A-Za-z0-9_-]+)/.exec((await lastMail(email)).bodyText!)![1];
   assert.equal((await c('POST', '/auth/verify-email', { token })).statusCode, 200);
   return { c, email };
 }
 
 async function stepUp(c: Client, email: string) {
   await c('POST', '/step-up/start');
-  const code = /([0-9]{6})/.exec(lastMail(email).bodyText!)![1];
+  const code = /([0-9]{6})/.exec((await lastMail(email)).bodyText!)![1];
   assert.equal((await c('POST', '/step-up/verify', { code })).statusCode, 200);
 }
 
@@ -74,15 +74,15 @@ const kycBody = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-const personalizedOf = (cardId: string) => {
-  const card = services.cards.get(cardId);
+const personalizedOf = async (cardId: string) => {
+  const card = await services.cards.get(cardId);
   return mock.cards.get(card.providerCardId!)!.input.personalized;
 };
 
 async function adminClient() {
   const u = await signedUp();
-  const id = (services.db.prepare('SELECT id FROM users WHERE email = ?').get(u.email) as { id: string }).id;
-  services.users.setRole(id, 'admin');
+  const id = (await services.db.prepare('SELECT id FROM users WHERE email = ?').get(u.email) as { id: string }).id;
+  await services.users.setRole(id, 'admin');
   return u.c;
 }
 
@@ -97,14 +97,14 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(first.status, 'ACTIVE');
     const ch = (await c('GET', '/me')).json().cardholder;
     assert.equal(ch.type, 'DELEGATE');
-    assert.equal(personalizedOf(first.id), false);
+    assert.equal(await personalizedOf(first.id), false);
 
     const sub = await c('POST', '/kyc', kycBody());
     assert.equal(sub.statusCode, 201, sub.body);
     assert.equal(sub.json().status, 'PENDING');
     assert.equal((await c('POST', '/kyc', kycBody())).json().error.code, 'kyc_pending');
     // Pending review changes nothing upstream.
-    assert.equal(services.cardholders.get(ch.id).type, 'DELEGATE');
+    assert.equal((await services.cardholders.get(ch.id)).type, 'DELEGATE');
 
     const a = await adminClient();
     const list = (await a('GET', '/admin/api/kyc?status=PENDING')).json();
@@ -128,17 +128,17 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal((await a('POST', `/admin/api/kyc/${list.items[0].id}/reject`, { reason: 'late' })).json().error.code, 'kyc_not_pending');
 
     const second = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
-    assert.equal(personalizedOf(second.id), true);
-    assert.equal(personalizedOf(first.id), false, 'existing cards keep their form');
+    assert.equal(await personalizedOf(second.id), true);
+    assert.equal(await personalizedOf(first.id), false, 'existing cards keep their form');
   });
 
   it('products can require approved real-name verification', async () => {
-    const strict = services.fees.saveProduct({ name: '实名卡', provider: 'mock', requireKyc: true });
-    const open = services.fees.saveProduct({ name: '普通卡', provider: 'mock' });
+    const strict = await services.fees.saveProduct({ name: '实名卡', provider: 'mock', requireKyc: true });
+    const open = await services.fees.saveProduct({ name: '普通卡', provider: 'mock' });
     assert.equal(strict.requireKyc, true);
     assert.equal(open.requireKyc, false);
     // Editing without the field keeps it.
-    assert.equal(services.fees.saveProduct({ id: strict.id, name: '实名卡 2', provider: 'mock' }).requireKyc, true);
+    assert.equal((await services.fees.saveProduct({ id: strict.id, name: '实名卡 2', provider: 'mock' })).requireKyc, true);
 
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
@@ -176,14 +176,14 @@ describe('non-personalized by default, platform-level real-name verification', (
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
     assert.equal((await c('GET', '/me')).json().cardholder.type, 'INDIVIDUAL');
-    assert.equal(personalizedOf(card.id), true);
+    assert.equal(await personalizedOf(card.id), true);
     const input = sent[0] as { type: string; identification: { number: string; frontFileId?: string } };
     assert.equal(input.type, 'INDIVIDUAL');
     assert.equal(input.identification.number, 'E7654321');
   });
 
   it('platform approval is followed by the issuer\'s own check, incl. a liveness link', async () => {
-    setup(true, 'PENDING');
+    await setup(true, 'PENDING');
     const { c } = await signedUp();
     await c('POST', '/kyc', kycBody());
     const a = await adminClient();
@@ -232,14 +232,14 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal((await c('POST', '/kyc', kycBody(addr({ state: undefined })))).json().error.code, 'invalid_state');
     assert.equal((await c('POST', '/kyc', kycBody(addr({ state: 'Atlantis' })))).json().error.code, 'invalid_state');
     assert.equal((await c('POST', '/kyc', kycBody(addr({ state: 'new york' })))).statusCode, 201);
-    const sub = services.kyc.latest((await c('GET', '/me')).json().user.id)!;
-    assert.equal(services.kyc.identity(sub.id).address.state, 'NY');
+    const sub = (await services.kyc.latest((await c('GET', '/me')).json().user.id))!;
+    assert.equal((await services.kyc.identity(sub.id)).address.state, 'NY');
     assert.ok((await c('GET', '/regions')).json().states.AU.some((s: { code: string }) => s.code === 'NSW'));
 
     const other = await signedUp();
     assert.equal((await other.c('POST', '/kyc', kycBody({ address: { line1: '1 Rd', city: 'HK', state: '九龙', postcode: '000000', country: 'HK' } }))).statusCode, 201);
-    const sub2 = services.kyc.latest((await other.c('GET', '/me')).json().user.id)!;
-    assert.equal(services.kyc.identity(sub2.id).address.state, undefined, 'no state for countries without a list');
+    const sub2 = (await services.kyc.latest((await other.c('GET', '/me')).json().user.id))!;
+    assert.equal((await services.kyc.identity(sub2.id)).address.state, undefined, 'no state for countries without a list');
   });
 
   it('validates identity and documents', async () => {
@@ -255,9 +255,9 @@ describe('non-personalized by default, platform-level real-name verification', (
   it('keeps identity and images encrypted at rest, and non-admins out', async () => {
     const { c } = await signedUp();
     await c('POST', '/kyc', kycBody());
-    const row = services.db.prepare('SELECT identity_sealed FROM kyc_submissions').get() as { identity_sealed: string };
+    const row = await services.db.prepare('SELECT identity_sealed FROM kyc_submissions').get() as { identity_sealed: string };
     assert.ok(!row.identity_sealed.includes('X1234567'));
-    const doc = services.db.prepare('SELECT data_sealed FROM kyc_documents LIMIT 1').get() as { data_sealed: Uint8Array };
+    const doc = await services.db.prepare('SELECT data_sealed FROM kyc_documents LIMIT 1').get() as { data_sealed: Uint8Array };
     assert.ok(!Buffer.from(doc.data_sealed).toString('base64').includes(JPEG.slice(0, 8)));
     assert.equal((await c('GET', '/admin/api/kyc')).statusCode, 403);
   });
@@ -286,7 +286,7 @@ describe('non-personalized by default, platform-level real-name verification', (
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const first = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
-    assert.equal(personalizedOf(first.id), false);
+    assert.equal(await personalizedOf(first.id), false);
     await c('POST', '/kyc', kycBody());
     const a = await adminClient();
     const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
@@ -302,11 +302,11 @@ describe('non-personalized by default, platform-level real-name verification', (
 
     // Approved upstream, but no webhook reached us: issuing reads the upstream state and goes personalized.
     const ch = (await c('GET', '/me')).json().cardholder;
-    mock.cardholders.get(services.cardholders.get(ch.id).providerCardholderId)!.type = 'INDIVIDUAL';
+    mock.cardholders.get((await services.cardholders.get(ch.id)).providerCardholderId)!.type = 'INDIVIDUAL';
     const second = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
     assert.equal(second.statusCode, 201, second.body);
-    assert.equal(personalizedOf(second.json().id), true);
-    assert.equal(services.cardholders.get(ch.id).type, 'INDIVIDUAL');
+    assert.equal(await personalizedOf(second.json().id), true);
+    assert.equal((await services.cardholders.get(ch.id)).type, 'INDIVIDUAL');
   });
 
   it('an admin can revoke an approval with bad data; the user resubmits and the new identity is synced', async () => {
@@ -315,8 +315,8 @@ describe('non-personalized by default, platform-level real-name verification', (
     await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
     await c('POST', '/kyc', kycBody({ address: { line1: '1 Main St', city: 'NYC', state: 'NY', postcode: 'bad', country: 'US' } }));
     const admin = await signedUp();
-    const adminId = (services.db.prepare('SELECT id FROM users WHERE email = ?').get(admin.email) as { id: string }).id;
-    services.users.setRole(adminId, 'admin');
+    const adminId = (await services.db.prepare('SELECT id FROM users WHERE email = ?').get(admin.email) as { id: string }).id;
+    await services.users.setRole(adminId, 'admin');
     const a = admin.c;
     const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
 
@@ -339,25 +339,25 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(me.cardholder.syncError, null, 'the failed sync is cleared');
     // Back to non-personalized cards until the new data is approved.
     const plain = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
-    assert.equal(personalizedOf(plain.id), false);
+    assert.equal(await personalizedOf(plain.id), false);
 
     assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
     const id2 = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
     const approved = (await a('POST', `/admin/api/kyc/${id2}/approve`)).json();
     assert.equal(approved.sync[0].cardholder.type, 'INDIVIDUAL');
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
-    assert.equal(personalizedOf(card.id), true);
+    assert.equal(await personalizedOf(card.id), true);
   });
 
   it('a cardholder still PENDING locally is re-read upstream before issuing (no webhook needed)', async () => {
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
-    const ch = services.cardholders.get((await c('GET', '/me')).json().cardholder.id);
+    const ch = await services.cardholders.get((await c('GET', '/me')).json().cardholder.id);
     const upstream = mock.cardholders.get(ch.providerCardholderId)!;
 
     // Upstream still reviewing: issuing is refused with the not-ready error.
-    services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
+    await services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
     upstream.status = 'PENDING';
     assert.equal((await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json().error.code, 'cardholder_not_ready');
 
@@ -365,10 +365,10 @@ describe('non-personalized by default, platform-level real-name verification', (
     upstream.status = 'READY';
     const ok = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
     assert.equal(ok.statusCode, 201, ok.body);
-    assert.equal(services.cardholders.get(ch.id).status, 'READY');
+    assert.equal((await services.cardholders.get(ch.id)).status, 'READY');
 
     // Admins can pull the status by hand too.
-    services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
+    await services.db.prepare(`UPDATE cardholders SET status = 'PENDING' WHERE id = ?`).run(ch.id);
     const a = await adminClient();
     const r = await a('POST', `/admin/api/cardholders/${ch.id}/refresh`);
     assert.equal(r.json().cardholder.status, 'READY');
@@ -389,7 +389,7 @@ describe('non-personalized by default, platform-level real-name verification', (
     mock.updateCardholder = orig;
     const ok = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
     assert.equal(ok.statusCode, 201, ok.body);
-    assert.equal(personalizedOf(ok.json().id), true);
+    assert.equal(await personalizedOf(ok.json().id), true);
   });
 });
 
@@ -405,7 +405,7 @@ describe('channel cardholder policy', () => {
   }
 
   it('DELEGATE: real-name users still get non-personalized cards, and no identity goes upstream', async () => {
-    setup(true, undefined, 'DELEGATE');
+    await setup(true, undefined, 'DELEGATE');
     const plain = await signedUp();
     await plain.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     assert.equal((await plain.c('POST', '/cards', { currency: 'USD', amount: 1_000 })).statusCode, 201);
@@ -416,14 +416,14 @@ describe('channel cardholder policy', () => {
     assert.equal((await c('GET', '/me')).json().kyc.issuer.status, 'NOT_REQUIRED');
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
     assert.equal((await c('GET', '/me')).json().cardholder.type, 'DELEGATE');
-    assert.equal(personalizedOf(card.id), false);
+    assert.equal(await personalizedOf(card.id), false);
     // A later re-sync leaves the DELEGATE alone.
-    const id = (services.db.prepare('SELECT user_id FROM cardholders WHERE id = ?').get((await c('GET', '/me')).json().cardholder.id) as { user_id: string }).user_id;
+    const id = (await services.db.prepare('SELECT user_id FROM cardholders WHERE id = ?').get((await c('GET', '/me')).json().cardholder.id) as { user_id: string }).user_id;
     assert.deepEqual(await services.cardholders.syncIdentity(id), []);
   });
 
   it('INDIVIDUAL: platform KYC is required before the first card', async () => {
-    setup(true, undefined, 'INDIVIDUAL');
+    await setup(true, undefined, 'INDIVIDUAL');
     const plain = await signedUp();
     await plain.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     assert.equal((await plain.c('GET', '/pricing?currency=USD')).json().defaults.requireKyc, true);
@@ -436,24 +436,24 @@ describe('channel cardholder policy', () => {
     assert.equal(sync.length, 1);
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
     assert.equal((await c('GET', '/me')).json().cardholder.type, 'INDIVIDUAL');
-    assert.equal(personalizedOf(card.id), true);
+    assert.equal(await personalizedOf(card.id), true);
   });
 
-  it('is part of an admin Airwallex channel config', () => {
-    const ch = services.channels.create({ name: 'awx-two', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', cardholderPolicy: 'INDIVIDUAL' } });
+  it('is part of an admin Airwallex channel config', async () => {
+    const ch = await services.channels.create({ name: 'awx-two', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', cardholderPolicy: 'INDIVIDUAL' } });
     assert.equal(ch.cardholderPolicy, 'INDIVIDUAL');
     assert.equal(ch.config?.cardholderPolicy, 'INDIVIDUAL');
     assert.equal(services.cardholders.policyOf('awx-two'), 'INDIVIDUAL');
-    assert.equal(services.channels.get('mock').cardholderPolicy, 'AUTO');
-    assert.equal(services.channels.update('awx-two', { config: { clientId: 'c' } }).cardholderPolicy, 'AUTO', 'defaults to AUTO');
+    assert.equal((await services.channels.get('mock')).cardholderPolicy, 'AUTO');
+    assert.equal((await services.channels.update('awx-two', { config: { clientId: 'c' } })).cardholderPolicy, 'AUTO', 'defaults to AUTO');
   });
 
-  it('CONSUMER programs only issue personalized cards, so their channels are INDIVIDUAL-only', () => {
-    const ch = services.channels.create({ name: 'awx-consumer', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', programPurpose: 'CONSUMER' } });
+  it('CONSUMER programs only issue personalized cards, so their channels are INDIVIDUAL-only', async () => {
+    const ch = await services.channels.create({ name: 'awx-consumer', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', programPurpose: 'CONSUMER' } });
     assert.equal(ch.config?.cardholderPolicy, 'AUTO', 'stored as chosen');
     assert.equal(ch.cardholderPolicy, 'INDIVIDUAL', 'but enforced as INDIVIDUAL');
     assert.equal(services.cardholders.policyOf('awx-consumer'), 'INDIVIDUAL');
-    assert.throws(
+    await assert.rejects(
       () => services.channels.update('awx-consumer', { config: { clientId: 'c', programPurpose: 'CONSUMER', cardholderPolicy: 'DELEGATE' } }),
       /CONSUMER/,
     );
@@ -467,11 +467,11 @@ describe('issuing webhooks', () => {
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
-    const providerId = services.cards.get(card.id).providerCardId!;
+    const providerId = (await services.cards.get(card.id)).providerCardId!;
     const hook = (body: object) => services.webhooks.handle('mock', { rawBody: JSON.stringify(body), headers: {} });
 
     assert.equal(await hook({ id: 'r1', type: 'card.reissued', providerId, maskedPan: '************9999' }), 'processed');
-    assert.equal(services.cards.get(card.id).maskedPan, '************9999');
+    assert.equal((await services.cards.get(card.id)).maskedPan, '************9999');
 
     const synced: string[] = [];
     services.transactions.syncCard = async (id) => { synced.push(id); return { fetched: 0, applied: 0 }; };
@@ -499,7 +499,7 @@ describe('secure iframe card details', () => {
     assert.equal(d.mode, 'iframe');
     assert.equal(d.pan, undefined);
     assert.equal(d.cvv, undefined);
-    const providerCardId = services.cards.get(card.id).providerCardId!;
+    const providerCardId = (await services.cards.get(card.id)).providerCardId!;
     assert.equal(d.messagePrefix, `${providerCardId}:details:`);
     assert.ok(Date.parse(d.expiresAt) > Date.now());
 
@@ -523,7 +523,7 @@ describe('secure iframe card details', () => {
   });
 
   it('falls back to direct details when the channel has no hosted display', async () => {
-    setup(false);
+    await setup(false);
     const { c, card } = await withCard();
     const d = (await c('GET', `/cards/${card.id}/sensitive`)).json();
     assert.equal(d.mode, 'direct');
@@ -532,8 +532,8 @@ describe('secure iframe card details', () => {
   });
 
   it('hides the mock page when dev tools are off', async () => {
-    const db = openDatabase(':memory:');
-    const prod = buildServer({
+    const db = await testDb();
+    const prod = await buildServer({
       apiKey: 'k'.repeat(16), logger: false,
       webApp: { cookieSecure: true, devTools: false },
       services: () => buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock')),

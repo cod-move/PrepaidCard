@@ -30,7 +30,7 @@ export class MockGateway implements PaymentGateway {
     };
   }
 
-  parseNotification(): GatewayNotification {
+  async parseNotification(): Promise<GatewayNotification> {
     throw new WebhookVerificationError('The mock gateway has no callbacks');
   }
 }

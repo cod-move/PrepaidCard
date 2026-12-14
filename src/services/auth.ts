@@ -100,17 +100,17 @@ export class AuthService {
     this.d.limiter.hit(`register:${ip}`, 10, 60 * MIN);
     validatePassword(password);
     const hash = await hashPassword(password);
-    const user = this.d.users.create(email);
-    this.d.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
+    const user = await this.d.users.create(email);
+    await this.d.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
     await this.sendVerificationEmail(user);
-    return { user, token: this.createSession(user.id) };
+    return { user, token: await this.createSession(user.id) };
   }
 
   async login(email: string, password: string, ip: string): Promise<{ user: User; token: string }> {
     const norm = email.trim().toLowerCase();
     this.d.limiter.hit(`login:${ip}:${norm}`, 10, 15 * MIN);
     this.d.limiter.hit(`login:${ip}`, 50, 15 * MIN);
-    const row = this.d.db
+    const row = await this.d.db
       .prepare('SELECT id, password_hash, disabled_at FROM users WHERE email = ?')
       .get(norm) as { id: string; password_hash: string | null; disabled_at: string | null } | undefined;
     if (!row?.password_hash) {
@@ -121,37 +121,37 @@ export class AuthService {
     if (!(await verifyPassword(password, row.password_hash))) throw invalidCredentials();
     if (row.disabled_at) throw new AppError(403, 'account_disabled', '账户已被停用，请联系客服');
     this.d.limiter.reset(`login:${ip}:${norm}`);
-    return { user: this.d.users.get(row.id), token: this.createSession(row.id) };
+    return { user: await this.d.users.get(row.id), token: await this.createSession(row.id) };
   }
 
   /** Returns the session's user for a valid, unexpired token of an enabled account. */
-  authenticate(token: string | undefined): SessionInfo | undefined {
+  async authenticate(token: string | undefined): Promise<SessionInfo | undefined> {
     if (!token) return undefined;
-    const row = this.d.db
+    const row = await this.d.db
       .prepare('SELECT user_id, expires_at, elevated_until FROM sessions WHERE token_hash = ?')
       .get(sha256(token)) as { user_id: string; expires_at: string; elevated_until: string | null } | undefined;
     if (!row) return undefined;
     if (row.expires_at < nowIso()) {
-      this.d.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+      await this.d.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
       return undefined;
     }
-    const user = this.d.users.get(row.user_id);
+    const user = await this.d.users.get(row.user_id);
     if (user.disabled) return undefined;
     const elevated = row.elevated_until && row.elevated_until > nowIso() ? row.elevated_until : null;
     return { user, elevatedUntil: elevated };
   }
 
-  logout(token: string | undefined): void {
-    if (token) this.d.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+  async logout(token: string | undefined): Promise<void> {
+    if (token) await this.d.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
   }
 
-  private createSession(userId: string): string {
+  private async createSession(userId: string): Promise<string> {
     const token = randomBytes(32).toString('base64url');
     const now = Date.now();
-    this.d.db
+    await this.d.db
       .prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
       .run(sha256(token), userId, new Date(now + SESSION_TTL_MS).toISOString(), new Date(now).toISOString());
-    this.d.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date(now).toISOString());
+    await this.d.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date(now).toISOString());
     return token;
   }
 
@@ -160,7 +160,7 @@ export class AuthService {
   async sendVerificationEmail(user: User): Promise<void> {
     if (user.emailVerified) return;
     this.d.limiter.hit(`verify-mail:${user.id}`, 5, 60 * MIN);
-    const token = this.d.tokens.issueLinkToken(user.id, 'verify_email', VERIFY_EMAIL_TTL_MS);
+    const token = await this.d.tokens.issueLinkToken(user.id, 'verify_email', VERIFY_EMAIL_TTL_MS);
     await this.d.mailer.send({
       to: user.email,
       userId: user.id,
@@ -170,10 +170,10 @@ export class AuthService {
     });
   }
 
-  verifyEmail(token: string): User {
-    const userId = this.d.tokens.consumeLinkToken('verify_email', token);
+  async verifyEmail(token: string): Promise<User> {
+    const userId = await this.d.tokens.consumeLinkToken('verify_email', token);
     if (!userId) throw new AppError(400, 'invalid_token', '验证链接无效或已过期，请重新发送');
-    this.d.db.prepare('UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?').run(nowIso(), userId);
+    await this.d.db.prepare('UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?').run(nowIso(), userId);
     return this.d.users.get(userId);
   }
 
@@ -184,11 +184,11 @@ export class AuthService {
     const norm = email.trim().toLowerCase();
     this.d.limiter.hit(`reset:${ip}`, 20, 60 * MIN);
     this.d.limiter.hit(`reset:${norm}`, 5, 60 * MIN);
-    const row = this.d.db.prepare('SELECT id, password_hash, disabled_at FROM users WHERE email = ?').get(norm) as
+    const row = await this.d.db.prepare('SELECT id, password_hash, disabled_at FROM users WHERE email = ?').get(norm) as
       | { id: string; password_hash: string | null; disabled_at: string | null }
       | undefined;
     if (!row?.password_hash || row.disabled_at) return;
-    const token = this.d.tokens.issueLinkToken(row.id, 'reset_password', RESET_TTL_MS);
+    const token = await this.d.tokens.issueLinkToken(row.id, 'reset_password', RESET_TTL_MS);
     await this.d.mailer.send({
       to: norm,
       userId: row.id,
@@ -201,19 +201,19 @@ export class AuthService {
   /** Sets the new password, signs out every device, and returns a fresh session. */
   async resetPassword(token: string, newPassword: string): Promise<{ user: User; token: string }> {
     validatePassword(newPassword);
-    const userId = this.d.tokens.consumeLinkToken('reset_password', token);
+    const userId = await this.d.tokens.consumeLinkToken('reset_password', token);
     if (!userId) throw new AppError(400, 'invalid_token', '重置链接无效或已过期，请重新申请');
     const hash = await hashPassword(newPassword);
-    this.d.db
+    await this.d.db
       .prepare('UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?')
       .run(hash, nowIso(), userId);
-    this.d.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-    const user = this.d.users.get(userId);
+    await this.d.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+    const user = await this.d.users.get(userId);
     await this.d.mailer.send({
       to: user.email, userId, purpose: 'password_changed', subject: `【${this.appName}】你的密码已修改`,
       text: '你的账户密码刚刚被重置，所有设备已退出登录。如果不是你本人操作，请立即联系客服。',
     });
-    return { user, token: this.createSession(userId) };
+    return { user, token: await this.createSession(userId) };
   }
 
   // ---------------- step-up (second factor) ----------------
@@ -254,7 +254,7 @@ export class AuthService {
 
   private async sendStepUpCode(user: User): Promise<{ method: 'email'; destination: string } | { method: 'password'; reason: PasswordStepUpReason }> {
     this.d.limiter.hit(`stepup-send:${user.id}`, 5, 15 * MIN);
-    const code = this.d.tokens.issueOtp(user.id, 'step_up', STEP_UP_CODE_TTL_MS);
+    const code = await this.d.tokens.issueOtp(user.id, 'step_up', STEP_UP_CODE_TTL_MS);
     const status = await this.d.mailer.send({
       to: user.email,
       userId: user.id,
@@ -274,7 +274,7 @@ export class AuthService {
   async verifyStepUpPassword(user: User, sessionToken: string, password: string): Promise<{ elevatedUntil: string }> {
     this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
     if (!this.passwordStepUp(user)) throw new AppError(400, 'password_step_up_unavailable', '请使用验证码完成验证');
-    const row = this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
+    const row = await this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
     if (!row?.password_hash || !(await verifyPassword(password, row.password_hash))) throw new AppError(400, 'invalid_password', '密码错误');
     return this.elevate(sessionToken);
   }
@@ -282,7 +282,7 @@ export class AuthService {
   /** Step-up with the second password. */
   async verifyStepUpSecurityPassword(user: User, sessionToken: string, password: string): Promise<{ elevatedUntil: string }> {
     this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
-    const row = this.d.db.prepare('SELECT security_password_hash FROM users WHERE id = ?').get(user.id) as { security_password_hash: string | null } | undefined;
+    const row = await this.d.db.prepare('SELECT security_password_hash FROM users WHERE id = ?').get(user.id) as { security_password_hash: string | null } | undefined;
     if (!row?.security_password_hash) throw new AppError(400, 'security_password_not_set', '尚未设置二次密码');
     if (!(await verifyPassword(password, row.security_password_hash))) throw new AppError(400, 'invalid_security_password', '二次密码错误');
     return this.elevate(sessionToken);
@@ -292,13 +292,13 @@ export class AuthService {
    * Verifies a 6-digit code and elevates the current session for STEP_UP_TTL_MS. The code is the
    * authenticator's unless the user chose the email code (or has no authenticator).
    */
-  verifyStepUp(user: User, sessionToken: string, code: string, method?: 'totp' | 'email'): { elevatedUntil: string } {
+  async verifyStepUp(user: User, sessionToken: string, code: string, method?: 'totp' | 'email'): Promise<{ elevatedUntil: string }> {
     this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
     const clean = code.replace(/\s/g, '');
     if (user.totpEnabled && method !== 'email') {
-      this.checkTotp(user.id, clean, 'totp_secret');
+      await this.checkTotp(user.id, clean, 'totp_secret');
     } else {
-      const r = this.d.tokens.verifyOtp(user.id, 'step_up', clean);
+      const r = await this.d.tokens.verifyOtp(user.id, 'step_up', clean);
       if (r === 'expired') throw new AppError(400, 'code_expired', '验证码已过期，请重新获取');
       if (r === 'locked') throw new AppError(400, 'code_locked', '错误次数过多，请重新获取验证码');
       if (r === 'invalid') throw new AppError(400, 'invalid_code', '验证码错误');
@@ -306,20 +306,20 @@ export class AuthService {
     return this.elevate(sessionToken);
   }
 
-  private elevate(sessionToken: string): { elevatedUntil: string } {
+  private async elevate(sessionToken: string): Promise<{ elevatedUntil: string }> {
     const until = new Date(Date.now() + STEP_UP_TTL_MS).toISOString();
-    this.d.db.prepare('UPDATE sessions SET elevated_until = ? WHERE token_hash = ?').run(until, sha256(sessionToken));
+    await this.d.db.prepare('UPDATE sessions SET elevated_until = ? WHERE token_hash = ?').run(until, sha256(sessionToken));
     return { elevatedUntil: until };
   }
 
-  private checkTotp(userId: string, code: string, column: 'totp_secret' | 'totp_pending_secret'): void {
-    const row = this.d.db.prepare(`SELECT ${column} AS secret, totp_last_step FROM users WHERE id = ?`).get(userId) as
+  private async checkTotp(userId: string, code: string, column: 'totp_secret' | 'totp_pending_secret'): Promise<void> {
+    const row = await this.d.db.prepare(`SELECT ${column} AS secret, totp_last_step FROM users WHERE id = ?`).get(userId) as
       | { secret: string | null; totp_last_step: number | null }
       | undefined;
     if (!row?.secret) throw new AppError(400, 'totp_not_setup', '尚未设置验证器');
     const step = verifyTotp(this.d.box.open(row.secret), code, { lastUsedStep: row.totp_last_step });
     if (step === undefined) throw new AppError(400, 'invalid_code', '验证码错误');
-    this.d.db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, userId);
+    await this.d.db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, userId);
   }
 
   // ---------------- TOTP enrollment ----------------
@@ -327,17 +327,17 @@ export class AuthService {
   async beginTotpSetup(user: User): Promise<{ secret: string; uri: string; qrDataUrl: string }> {
     if (user.totpEnabled) throw new AppError(409, 'totp_enabled', '已开启验证器');
     const secret = generateTotpSecret();
-    this.d.db.prepare('UPDATE users SET totp_pending_secret = ? WHERE id = ?').run(this.d.box.seal(secret), user.id);
+    await this.d.db.prepare('UPDATE users SET totp_pending_secret = ? WHERE id = ?').run(this.d.box.seal(secret), user.id);
     const uri = otpauthUri(secret, user.email, this.appName);
     const svg = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
     return { secret, uri, qrDataUrl: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
   }
 
-  confirmTotpSetup(user: User, sessionToken: string, code: string): User {
+  async confirmTotpSetup(user: User, sessionToken: string, code: string): Promise<User> {
     this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
-    this.checkTotp(user.id, code.replace(/\s/g, ''), 'totp_pending_secret');
-    this.d.db.prepare('UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL WHERE id = ?').run(user.id);
-    this.elevate(sessionToken);
+    await this.checkTotp(user.id, code.replace(/\s/g, ''), 'totp_pending_secret');
+    await this.d.db.prepare('UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL WHERE id = ?').run(user.id);
+    await this.elevate(sessionToken);
     return this.d.users.get(user.id);
   }
 
@@ -346,23 +346,23 @@ export class AuthService {
   /** Set or change the second password. Caller must ensure the session is elevated. */
   async setSecurityPassword(user: User, password: string): Promise<User> {
     validateSecurityPassword(password);
-    const row = this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
+    const row = await this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
     if (row?.password_hash && (await verifyPassword(password, row.password_hash))) {
       throw new AppError(400, 'same_as_login_password', '二次密码不能和登录密码相同');
     }
-    this.d.db.prepare('UPDATE users SET security_password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
+    await this.d.db.prepare('UPDATE users SET security_password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
     return this.d.users.get(user.id);
   }
 
   /** Caller must ensure the session is elevated. */
-  removeSecurityPassword(user: User): User {
-    this.d.db.prepare('UPDATE users SET security_password_hash = NULL WHERE id = ?').run(user.id);
+  async removeSecurityPassword(user: User): Promise<User> {
+    await this.d.db.prepare('UPDATE users SET security_password_hash = NULL WHERE id = ?').run(user.id);
     return this.d.users.get(user.id);
   }
 
   /** Caller must ensure the session is elevated. */
-  disableTotp(user: User): User {
-    this.d.db.prepare('UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_last_step = NULL WHERE id = ?').run(user.id);
+  async disableTotp(user: User): Promise<User> {
+    await this.d.db.prepare('UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_last_step = NULL WHERE id = ?').run(user.id);
     return this.d.users.get(user.id);
   }
 }

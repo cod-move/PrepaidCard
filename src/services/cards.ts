@@ -124,7 +124,7 @@ export interface CardServiceOptions {
   logger?: { warn: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
   fees?: FeeService;
   /** Max live cards of a kind for a user (0 = unlimited). Checked atomically with the insert. */
-  maxCards?: (userId: string, kind: CardKind) => number;
+  maxCards?: (userId: string, kind: CardKind) => Promise<number>;
   /** Platform-wide card amount ranges; a product's own range wins. */
   defaultAmountRanges?: () => Record<CardKind, AmountRange>;
   coupons?: CouponService;
@@ -143,7 +143,7 @@ export class CardService {
   private readonly wallet: WalletService;
   private readonly log: NonNullable<CardServiceOptions['logger']>;
   private readonly fees: FeeService | undefined;
-  private readonly maxCards: (userId: string, kind: CardKind) => number;
+  private readonly maxCards: (userId: string, kind: CardKind) => Promise<number>;
   private readonly defaultAmountRanges: () => Record<CardKind, AmountRange>;
   private readonly coupons: CouponService | undefined;
   private readonly referrals: ReferralService | undefined;
@@ -157,7 +157,7 @@ export class CardService {
     this.wallet = wallet;
     this.log = opts.logger ?? { warn: () => {}, error: () => {} };
     this.fees = opts.fees;
-    this.maxCards = opts.maxCards ?? (() => 0);
+    this.maxCards = opts.maxCards ?? (async () => 0);
     this.defaultAmountRanges = opts.defaultAmountRanges ?? (() => ({ regular: NO_RANGE, singleUse: NO_RANGE }));
   }
 
@@ -165,14 +165,14 @@ export class CardService {
    * Product to issue: the requested one (must be enabled), or else the first enabled product on
    * `channel` (any issuable channel when omitted). null when no products are configured.
    */
-  resolveProduct(productId: string | undefined, channel?: string): CardProduct | null {
+  async resolveProduct(productId: string | undefined, channel?: string): Promise<CardProduct | null> {
     if (!this.fees) return null;
     if (productId) {
-      const p = this.fees.getProduct(productId);
+      const p = await this.fees.getProduct(productId);
       if (!p.enabled || !this.providers.issuable(this.channelOf(p))) throw badRequest('product_unavailable', '该卡产品暂不可用');
       return p;
     }
-    return this.fees.listProducts({ enabledOnly: true }).find((p) => (channel ? this.channelOf(p) === channel : this.providers.issuable(this.channelOf(p)))) ?? null;
+    return (await this.fees.listProducts({ enabledOnly: true })).find((p) => (channel ? this.channelOf(p) === channel : this.providers.issuable(this.channelOf(p)))) ?? null;
   }
 
   /** Amount range for a kind of card: the product's own, else the platform default. */
@@ -186,61 +186,61 @@ export class CardService {
   }
 
   /** Cards of a kind that count against the per-user limit (everything not in a terminal state). */
-  liveCount(userId: string, kind: CardKind): number {
-    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND single_use = ? AND status NOT IN (${TERMINAL_SQL}) AND deleted_at IS NULL`)
+  async liveCount(userId: string, kind: CardKind): Promise<number> {
+    return Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND single_use = ? AND status NOT IN (${TERMINAL_SQL}) AND deleted_at IS NULL`)
       .get(userId, kind === 'singleUse' ? 1 : 0) as { n: number }).n);
   }
 
   /** Per-kind card limits (max 0 = unlimited) and how many live cards count against them. */
-  cardQuota(userId: string): Record<CardKind, { max: number; used: number }> {
-    const q = (kind: CardKind) => ({ max: this.maxCards(userId, kind), used: this.liveCount(userId, kind) });
-    return { regular: q('regular'), singleUse: q('singleUse') };
+  async cardQuota(userId: string): Promise<Record<CardKind, { max: number; used: number }>> {
+    const q = async (kind: CardKind) => ({ max: await this.maxCards(userId, kind), used: await this.liveCount(userId, kind) });
+    return { regular: await q('regular'), singleUse: await q('singleUse') };
   }
 
   // ---------------- queries ----------------
 
-  get(id: string): Card {
-    const row = this.db.prepare('SELECT * FROM cards WHERE id = ? AND deleted_at IS NULL').get(id) as Row | undefined;
+  async get(id: string): Promise<Card> {
+    const row = await this.db.prepare('SELECT * FROM cards WHERE id = ? AND deleted_at IS NULL').get(id) as Row | undefined;
     if (!row) throw notFound('Card');
     return toCard(row);
   }
 
-  findByProviderId(provider: string, providerCardId: string): Card | undefined {
-    const row = this.db.prepare('SELECT * FROM cards WHERE provider = ? AND provider_card_id = ?').get(provider, providerCardId) as Row | undefined;
+  async findByProviderId(provider: string, providerCardId: string): Promise<Card | undefined> {
+    const row = await this.db.prepare('SELECT * FROM cards WHERE provider = ? AND provider_card_id = ?').get(provider, providerCardId) as Row | undefined;
     return row ? toCard(row) : undefined;
   }
 
   /** Admin listing with optional filters. */
-  list(filter: { status?: string; userId?: string; q?: string; limit?: number; offset?: number } = {}): { items: Array<Card & { userEmail: string }>; total: number } {
+  async list(filter: { status?: string; userId?: string; q?: string; limit?: number; offset?: number } = {}): Promise<{ items: Array<Card & { userEmail: string }>; total: number }> {
     const where: string[] = ['c.deleted_at IS NULL'];
     const args: string[] = [];
     if (filter.status) { where.push('c.status = ?'); args.push(filter.status); }
     if (filter.userId) { where.push('c.user_id = ?'); args.push(filter.userId); }
     if (filter.q) {
-      where.push('(u.email LIKE ? OR c.nickname LIKE ? OR c.masked_pan LIKE ? OR c.id = ?)');
+      where.push('(u.email ILIKE ? OR c.nickname ILIKE ? OR c.masked_pan ILIKE ? OR c.id = ?)');
       args.push(`%${filter.q}%`, `%${filter.q}%`, `%${filter.q}%`, filter.q);
     }
     const w = `WHERE ${where.join(' AND ')}`;
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards c JOIN users u ON u.id = c.user_id ${w}`).get(...args) as { n: number }).n);
-    const rows = this.db
+    const total = Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM cards c JOIN users u ON u.id = c.user_id ${w}`).get(...args) as { n: number }).n);
+    const rows = await this.db
       .prepare(`SELECT c.*, u.email AS user_email FROM cards c JOIN users u ON u.id = c.user_id ${w} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`)
       .all(...args, filter.limit ?? 50, filter.offset ?? 0) as unknown as Array<Row & { user_email: string }>;
     return { items: rows.map((r) => ({ ...toCard(r), userEmail: r.user_email })), total };
   }
 
-  countByStatus(): Record<string, number> {
-    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM cards WHERE deleted_at IS NULL GROUP BY status').all() as Array<{ status: string; n: number }>;
+  async countByStatus(): Promise<Record<string, number>> {
+    const rows = await this.db.prepare('SELECT status, COUNT(*) AS n FROM cards WHERE deleted_at IS NULL GROUP BY status').all() as Array<{ status: string; n: number }>;
     return Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
   }
 
-  listByUser(userId: string): Card[] {
-    return (this.db.prepare('SELECT * FROM cards WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toCard);
+  async listByUser(userId: string): Promise<Card[]> {
+    return (await this.db.prepare('SELECT * FROM cards WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toCard);
   }
 
   // ---------------- issue ----------------
 
   async issue(userId: string, req: IssueCardRequest): Promise<Card> {
-    const existing = this.db.prepare('SELECT * FROM cards WHERE idempotency_key = ?').get(req.idempotencyKey) as Row | undefined;
+    const existing = await this.db.prepare('SELECT * FROM cards WHERE idempotency_key = ?').get(req.idempotencyKey) as Row | undefined;
     if (existing) {
       if (existing.user_id !== userId) throw conflict('idempotency_key_reused', 'idempotencyKey belongs to another request');
       // A previous attempt timed out before upstream confirmed: resume it with the same key.
@@ -262,7 +262,7 @@ export class CardService {
       throw badRequest('invalid_limit', 'perTransactionLimit is required for WALLET cards');
     }
 
-    const holder = this.cardholders.get(req.cardholderId);
+    const holder = await this.cardholders.get(req.cardholderId);
     if (holder.userId !== userId) throw notFound('Cardholder');
     if (holder.status !== 'READY') throw conflict('cardholder_not_ready', `Cardholder status is ${holder.status}, must be READY`);
     if (!this.providers.issuable(holder.provider)) throw conflict('channel_disabled', '该发卡渠道已暂停开卡');
@@ -273,7 +273,7 @@ export class CardService {
     const currency = req.currency.toUpperCase();
     const allocated = fundingMode === 'PREFUNDED' ? req.amount! : 0;
     // A product belongs to one channel; the card is issued there, so the cardholder must be on it too.
-    const product = req.productId ? this.resolveProduct(req.productId) : this.resolveProduct(undefined, holder.provider);
+    const product = req.productId ? await this.resolveProduct(req.productId) : await this.resolveProduct(undefined, holder.provider);
     if (product && this.channelOf(product) !== holder.provider) {
       throw badRequest('product_channel_mismatch', `Card product ${product.name} is issued on channel ${this.channelOf(product)}, cardholder is on ${holder.provider}`);
     }
@@ -291,8 +291,8 @@ export class CardService {
     if (range.max > 0 && cardAmount > range.max) throw badRequest('amount_above_max', `${label}额度不能超过 ${fmt(range.max, req.currency.toUpperCase())}`);
 
     const productId = product?.id ?? null;
-    const fullFee = this.fees?.issueFee(userId, productId, currency, kind === 'singleUse') ?? 0;
-    const coupon = this.quoteCoupon(userId, req.couponCode, { currency, productId, fee: fullFee });
+    const fullFee = await this.fees?.issueFee(userId, productId, currency, kind === 'singleUse') ?? 0;
+    const coupon = await this.quoteCoupon(userId, req.couponCode, { currency, productId, fee: fullFee });
     const issueFee = fullFee - (coupon?.discount ?? 0);
     const controls: CardControls = {
       currency,
@@ -307,12 +307,12 @@ export class CardService {
 
     const id = randomUUID();
     const now = nowIso();
-    transaction(this.db, () => {
-      const max = this.maxCards(userId, kind);
-      if (max > 0 && this.liveCount(userId, kind) >= max) {
+    await transaction(this.db, async () => {
+      const max = await this.maxCards(userId, kind);
+      if (max > 0 && await this.liveCount(userId, kind) >= max) {
         throw new AppError(409, 'card_limit_reached', `每个账户最多持有 ${max} 张${label}（已注销的不计）`);
       }
-      this.db
+      await this.db
         .prepare(
           `INSERT INTO cards (id, user_id, cardholder_id, provider, idempotency_key, status, form_factor, funding_mode, currency,
                               allocated_amount, controls_json, nickname, product_id, issue_fee, single_use, coupon_id, created_at, updated_at)
@@ -320,23 +320,23 @@ export class CardService {
         )
         .run(id, userId, holder.id, holder.provider, req.idempotencyKey, fundingMode, currency, allocated, JSON.stringify(controls), req.nickname ?? null, productId, issueFee, req.singleUse ? 1 : 0, coupon?.coupon.id ?? null, now, now);
       if (coupon) {
-        this.coupons!.redeem(userId, id, currency, coupon);
+        await this.coupons!.redeem(userId, id, currency, coupon);
         // Bound before the fee is charged, so the referrer already earns on this card's fee.
-        if (coupon.coupon.referrerId) this.referrals?.bind(userId, coupon.coupon.referrerId, coupon.coupon.id);
+        if (coupon.coupon.referrerId) await this.referrals?.bind(userId, coupon.coupon.referrerId, coupon.coupon.id);
       }
       if (issueFee > 0) {
-        this.wallet.apply({ userId, currency, type: 'FEE', availableDelta: -issueFee, cardId: id, reference: `fee:issue:${id}`, note: 'issue' });
+        await this.wallet.apply({ userId, currency, type: 'FEE', availableDelta: -issueFee, cardId: id, reference: `fee:issue:${id}`, note: 'issue' });
       }
       if (allocated > 0) {
-        this.wallet.apply({ userId, currency, type: 'CARD_RESERVE', availableDelta: -allocated, reservedDelta: allocated, cardId: id });
+        await this.wallet.apply({ userId, currency, type: 'CARD_RESERVE', availableDelta: -allocated, reservedDelta: allocated, cardId: id });
       }
     });
 
-    return this.createUpstream(this.get(id), req);
+    return this.createUpstream(await this.get(id), req);
   }
 
   private async createUpstream(card: Card, req: Pick<IssueCardRequest, 'createdBy' | 'autoCloseDate'>): Promise<Card> {
-    const holder = this.cardholders.get(card.cardholderId);
+    const holder = await this.cardholders.get(card.cardholderId);
     const provider = this.providers.get(card.provider);
     let upstream: ProviderCard;
     try {
@@ -350,7 +350,7 @@ export class CardService {
         metadata: { platform_card_id: card.id.slice(0, 36), user_id: card.userId.slice(0, 36) },
         createdBy: req.createdBy,
         autoCloseDate: req.autoCloseDate,
-        bin: card.productId && this.fees ? (this.fees.getProduct(card.productId).bin ?? undefined) : undefined,
+        bin: card.productId && this.fees ? ((await this.fees.getProduct(card.productId)).bin ?? undefined) : undefined,
       });
     } catch (err) {
       if (err instanceof ProviderError && !err.retryable) {
@@ -362,14 +362,14 @@ export class CardService {
       throw new AppError(503, 'upstream_pending', 'Upstream did not confirm card creation. Retry with the same idempotencyKey.');
     }
 
-    this.db
+    await this.db
       .prepare(
         `UPDATE cards SET provider_card_id = ?, status = ?, raw_status = ?, masked_pan = ?, brand = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(upstream.providerId, upstream.status, upstream.rawStatus, upstream.maskedPan ?? null, upstream.brand ?? null, nowIso(), card.id);
 
-    if (TERMINAL_CARD_STATUSES.has(upstream.status)) await this.settle(this.get(card.id));
+    if (TERMINAL_CARD_STATUSES.has(upstream.status)) await this.settle(await this.get(card.id));
     return this.get(card.id);
   }
 
@@ -379,25 +379,25 @@ export class CardService {
   }
 
   /** The coupon's effect on this card, or null without a code. Throws when the code does not apply. */
-  quoteCoupon(userId: string, code: string | undefined, ctx: { currency: string; productId: string | null; fee: number }): CouponQuote | null {
+  async quoteCoupon(userId: string, code: string | undefined, ctx: { currency: string; productId: string | null; fee: number }): Promise<CouponQuote | null> {
     if (!code?.trim()) return null;
     if (!this.coupons) throw badRequest('coupons_unavailable', '暂不支持开卡券');
     return this.coupons.quote(userId, code, ctx);
   }
 
   private async markFailed(card: Card, reason: string): Promise<void> {
-    this.db.prepare(`UPDATE cards SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ?`).run(reason.slice(0, 500), nowIso(), card.id);
-    this.coupons?.release(card.id);
+    await this.db.prepare(`UPDATE cards SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ?`).run(reason.slice(0, 500), nowIso(), card.id);
+    await this.coupons?.release(card.id);
     if (card.issueFee > 0) {
-      transaction(this.db, () => {
-        if (this.wallet.hasReference(`fee:issue-refund:${card.id}`)) return;
-        this.wallet.apply({
+      await transaction(this.db, async () => {
+        if (await this.wallet.hasReference(`fee:issue-refund:${card.id}`)) return;
+        await this.wallet.apply({
           userId: card.userId, currency: card.currency, type: 'FEE_REFUND', availableDelta: card.issueFee,
           cardId: card.id, reference: `fee:issue-refund:${card.id}`, note: 'issue',
         });
       });
     }
-    await this.settle(this.get(card.id));
+    await this.settle(await this.get(card.id));
   }
 
   // ---------------- lifecycle ----------------
@@ -407,10 +407,10 @@ export class CardService {
    * reserve were returned when it failed; the row is kept (hidden) for those ledger entries.
    */
   async remove(id: string): Promise<Card> {
-    let card = this.get(id);
+    let card = await this.get(id);
     if (card.status !== 'FAILED') throw conflict('card_not_failed', '只能删除开卡失败的卡片');
     if (!card.settledAt) card = await this.settle(card);
-    this.db.prepare('UPDATE cards SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL').run(nowIso(), nowIso(), id);
+    await this.db.prepare('UPDATE cards SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL').run(nowIso(), nowIso(), id);
     return card;
   }
 
@@ -424,13 +424,13 @@ export class CardService {
 
   /** Closes upstream, then refunds the unspent remainder to the wallet. */
   async close(id: string): Promise<Card> {
-    const card = this.get(id);
+    const card = await this.get(id);
     if (card.status === 'CLOSED') return card.settledAt ? card : this.settle(card);
     return this.changeStatus(id, 'CLOSED');
   }
 
   private async changeStatus(id: string, status: 'ACTIVE' | 'INACTIVE' | 'CLOSED'): Promise<Card> {
-    const card = this.requireLive(id);
+    const card = await this.requireLive(id);
     const upstream = await this.providers.get(card.provider).updateCard(card.providerCardId!, { status });
     return this.applyUpstream(card, upstream);
   }
@@ -442,12 +442,12 @@ export class CardService {
   async topUp(id: string, amount: number): Promise<Card> {
     assertMinorAmount(amount);
     if (amount === 0) throw badRequest('invalid_amount', 'amount must be > 0');
-    const card = this.requireLive(id);
+    const card = await this.requireLive(id);
     if (card.fundingMode !== 'PREFUNDED') throw conflict('not_prefunded', 'Only PREFUNDED cards can be topped up; WALLET cards spend the wallet directly');
     if (card.controls.singleUse) throw conflict('single_use_card', 'Single-use cards cannot be topped up');
 
     const newTotal = card.allocatedAmount + amount;
-    const { max } = this.amountRange(card.productId && this.fees ? this.fees.getProduct(card.productId) : null, 'regular');
+    const { max } = this.amountRange(card.productId && this.fees ? await this.fees.getProduct(card.productId) : null, 'regular');
     if (max > 0 && newTotal > max) {
       throw badRequest('amount_above_max', `卡内额度最多 ${fmt(max, card.currency)}，本次最多还能充值 ${fmt(Math.max(0, max - card.allocatedAmount), card.currency)}`);
     }
@@ -466,7 +466,7 @@ export class CardService {
    *   perTransactionLimit: null removes it (WALLET cards must keep one).
    */
   async adjustLimits(id: string, input: { amount?: number | null; perTransactionLimit?: number | null }): Promise<Card> {
-    const card = this.requireLive(id);
+    const card = await this.requireLive(id);
     for (const [k, v] of Object.entries(input)) {
       if (v === null || v === undefined) continue;
       assertMinorAmount(v, k);
@@ -513,9 +513,9 @@ export class CardService {
     const save = (allocated: number, c: CardControls) =>
       this.db.prepare('UPDATE cards SET allocated_amount = ?, controls_json = ?, updated_at = ? WHERE id = ?').run(allocated, JSON.stringify(c), nowIso(), card.id);
     if (delta > 0) {
-      transaction(this.db, () => {
-        this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RESERVE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
-        save(nextAllocated, controls);
+      await transaction(this.db, async () => {
+        await this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RESERVE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
+        await save(nextAllocated, controls);
       });
     }
     const provider = this.providers.get(card.provider);
@@ -535,21 +535,21 @@ export class CardService {
       }
       if (applied !== true) {
         if (delta > 0) {
-          transaction(this.db, () => {
-            this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: delta, reservedDelta: -delta, cardId: card.id });
-            save(card.allocatedAmount, card.controls);
+          await transaction(this.db, async () => {
+            await this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: delta, reservedDelta: -delta, cardId: card.id });
+            await save(card.allocatedAmount, card.controls);
           });
         }
         throw err instanceof ProviderError ? new AppError(424, 'upstream_rejected', err.message) : err;
       }
     }
     if (delta <= 0) {
-      transaction(this.db, () => {
-        if (delta < 0) this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
-        save(nextAllocated, controls);
+      await transaction(this.db, async () => {
+        if (delta < 0) await this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
+        await save(nextAllocated, controls);
       });
     }
-    return upstream ? this.applyUpstream(this.get(card.id), upstream) : this.get(card.id);
+    return upstream ? this.applyUpstream(await this.get(card.id), upstream) : await this.get(card.id);
   }
 
   /**
@@ -557,29 +557,29 @@ export class CardService {
    * this platform); falls back to raw PAN/CVV, which is never persisted or logged and must not be cached.
    */
   async detailsDisplay(id: string, opts: { lang?: string } = {}): Promise<CardDetailsDisplay> {
-    const card = this.requireLive(id);
+    const card = await this.requireLive(id);
     const provider = this.providers.get(card.provider);
     if (provider.createCardDetailsFrame) return { mode: 'iframe', ...(await provider.createCardDetailsFrame(card.providerCardId!, opts)) };
     return { mode: 'direct', ...(await provider.getSensitiveDetails(card.providerCardId!)) };
   }
 
   async remainingLimits(id: string) {
-    const card = this.get(id);
+    const card = await this.get(id);
     if (!card.providerCardId) throw conflict('card_not_issued', 'Card was never issued upstream');
     return this.providers.get(card.provider).getRemainingLimits(card.providerCardId);
   }
 
   /** Webhook entry point. Returns false when the card is unknown locally. */
   async applyProviderStatus(provider: string, providerCardId: string, status: CardStatus): Promise<boolean> {
-    const row = this.db.prepare('SELECT * FROM cards WHERE provider = ? AND provider_card_id = ?').get(provider, providerCardId) as Row | undefined;
+    const row = await this.db.prepare('SELECT * FROM cards WHERE provider = ? AND provider_card_id = ?').get(provider, providerCardId) as Row | undefined;
     if (!row) return false;
     await this.applyUpstream(toCard(row), { providerId: providerCardId, status, rawStatus: status });
     return true;
   }
 
   /** Upstream renewed the card (same id). Only the masked number can change on our side. */
-  applyReissue(provider: string, providerCardId: string, maskedPan?: string): boolean {
-    const res = this.db
+  async applyReissue(provider: string, providerCardId: string, maskedPan?: string): Promise<boolean> {
+    const res = await this.db
       .prepare('UPDATE cards SET masked_pan = COALESCE(?, masked_pan), updated_at = ? WHERE provider = ? AND provider_card_id = ?')
       .run(maskedPan ?? null, nowIso(), provider, providerCardId);
     return Number(res.changes) > 0;
@@ -587,8 +587,8 @@ export class CardService {
 
   // ---------------- internals ----------------
 
-  private requireLive(id: string): Card {
-    const card = this.get(id);
+  private async requireLive(id: string): Promise<Card> {
+    const card = await this.get(id);
     if (!card.providerCardId || card.status === 'CREATING') throw conflict('card_not_issued', 'Card is not issued yet');
     if (TERMINAL_CARD_STATUSES.has(card.status)) throw conflict('card_terminal', `Card is ${card.status}`);
     return card;
@@ -597,11 +597,11 @@ export class CardService {
   private async applyUpstream(card: Card, upstream: ProviderCard): Promise<Card> {
     // Terminal states are sticky: a late/out-of-order event must not resurrect a closed card.
     if (!TERMINAL_CARD_STATUSES.has(card.status)) {
-      this.db
+      await this.db
         .prepare('UPDATE cards SET status = ?, raw_status = ?, masked_pan = COALESCE(?, masked_pan), updated_at = ? WHERE id = ?')
         .run(upstream.status, upstream.rawStatus, upstream.maskedPan ?? null, nowIso(), card.id);
     }
-    const updated = this.get(card.id);
+    const updated = await this.get(card.id);
     if (TERMINAL_CARD_STATUSES.has(updated.status) && !updated.settledAt) return this.settle(updated);
     return updated;
   }
@@ -614,7 +614,7 @@ export class CardService {
     if (card.settledAt) return card;
     if (card.fundingMode === 'WALLET') {
       // Nothing reserved. Pending holds are resolved by their reversal/expiry/clearing events.
-      this.db.prepare('UPDATE cards SET settled_at = ?, updated_at = ? WHERE id = ? AND settled_at IS NULL').run(nowIso(), nowIso(), card.id);
+      await this.db.prepare('UPDATE cards SET settled_at = ?, updated_at = ? WHERE id = ? AND settled_at IS NULL').run(nowIso(), nowIso(), card.id);
       return this.get(card.id);
     }
     let remaining = card.allocatedAmount;
@@ -626,16 +626,16 @@ export class CardService {
     }
     const spent = card.allocatedAmount - remaining;
 
-    transaction(this.db, () => {
-      const fresh = this.db.prepare('SELECT settled_at FROM cards WHERE id = ?').get(card.id) as { settled_at: string | null };
+    await transaction(this.db, async () => {
+      const fresh = await this.db.prepare('SELECT settled_at FROM cards WHERE id = ?').get(card.id) as { settled_at: string | null };
       if (fresh.settled_at) return;
       if (remaining > 0) {
-        this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: remaining, reservedDelta: -remaining, cardId: card.id });
+        await this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: remaining, reservedDelta: -remaining, cardId: card.id });
       }
       if (spent > 0) {
-        this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_SPEND', availableDelta: 0, reservedDelta: -spent, cardId: card.id });
+        await this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_SPEND', availableDelta: 0, reservedDelta: -spent, cardId: card.id });
       }
-      this.db.prepare('UPDATE cards SET settled_at = ?, updated_at = ? WHERE id = ?').run(nowIso(), nowIso(), card.id);
+      await this.db.prepare('UPDATE cards SET settled_at = ?, updated_at = ? WHERE id = ?').run(nowIso(), nowIso(), card.id);
     });
     return this.get(card.id);
   }

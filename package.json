@@ -13,18 +13,22 @@
     "typecheck": "tsc",
     "test": "node --test \"test/**/*.test.ts\"",
     "seed": "node --env-file-if-exists=.env scripts/seed-demo.ts",
-    "admin:create": "node --env-file-if-exists=.env scripts/create-admin.ts"
+    "admin:create": "node --env-file-if-exists=.env scripts/create-admin.ts",
+    "db:import-sqlite": "node --env-file-if-exists=.env scripts/migrate-sqlite-to-pg.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@fastify/static": "^11.0.0",
     "fastify": "^5.12.8",
     "nodemailer": "^10.6.3",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
     "typescript": "^7.0.2"
   }

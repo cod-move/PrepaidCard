@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices, type Services } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
@@ -16,13 +16,13 @@ import { currentStep, totpAt } from '../src/security/totp.ts';
 let app: FastifyInstance;
 let services: Services;
 
-beforeEach(() => {
-  const db = openDatabase(':memory:');
-  app = buildServer({
+beforeEach(async () => {
+  const db = await testDb();
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
+    services: async () => (services = await buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
   });
 });
 
@@ -46,28 +46,28 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 
-const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
-const linkToken = (to: string) => /token=([A-Za-z0-9_-]+)/.exec(lastMail(to).bodyText!)![1]!;
-const otp = (to: string) => /([0-9]{6})/.exec(lastMail(to).bodyText!)![1]!;
+const lastMail = async (to: string) => (await services.mailer.list({ to, limit: 1 }))[0]!;
+const linkToken = async (to: string) => /token=([A-Za-z0-9_-]+)/.exec((await lastMail(to)).bodyText!)![1]!;
+const otp = async (to: string) => /([0-9]{6})/.exec((await lastMail(to)).bodyText!)![1]!;
 
 async function register(verify = true): Promise<{ c: Client; email: string; id: string }> {
   const c = client();
   const email = `${randomUUID()}@example.com`;
   const res = await c('POST', '/auth/register', { email, password: PW });
   assert.equal(res.statusCode, 201, res.body);
-  if (verify) assert.equal((await c('POST', '/auth/verify-email', { token: linkToken(email) })).statusCode, 200);
+  if (verify) assert.equal((await c('POST', '/auth/verify-email', { token: await linkToken(email) })).statusCode, 200);
   return { c, email, id: res.json().user.id };
 }
 
 async function stepUp(c: Client, email: string) {
   assert.equal((await c('POST', '/step-up/start')).json().method, 'email');
-  const res = await c('POST', '/step-up/verify', { code: otp(email) });
+  const res = await c('POST', '/step-up/verify', { code: await otp(email) });
   assert.equal(res.statusCode, 200, res.body);
 }
 
 async function admin() {
   const a = await register();
-  services.users.setRole(a.id, 'admin');
+  await services.users.setRole(a.id, 'admin');
   return a;
 }
 
@@ -82,7 +82,7 @@ describe('email verification', () => {
     assert.equal((await c('GET', '/me')).json().user.emailVerified, false);
     assert.equal((await c('POST', '/kyc', {})).json().error.code, 'email_not_verified');
 
-    const token = linkToken(email);
+    const token = await linkToken(email);
     assert.equal((await c('POST', '/auth/verify-email', { token })).json().user.emailVerified, true);
     assert.equal((await c('POST', '/auth/verify-email', { token })).json().error.code, 'invalid_token');
     assert.equal((await c('POST', '/kyc', {})).statusCode, 400, 'past the email gate, only validation remains');
@@ -90,9 +90,9 @@ describe('email verification', () => {
 
   it('can resend the verification email', async () => {
     const { c, email } = await register(false);
-    const first = linkToken(email);
+    const first = await linkToken(email);
     await c('POST', '/me/resend-verification');
-    assert.notEqual(linkToken(email), first);
+    assert.notEqual(await linkToken(email), first);
   });
 });
 
@@ -100,14 +100,14 @@ describe('password reset', () => {
   it('does not reveal whether an account exists', async () => {
     const res = await client()('POST', '/auth/forgot', { email: 'nobody@example.com' });
     assert.deepEqual(res.json(), { ok: true });
-    assert.equal(services.mailer.list({ to: 'nobody@example.com' }).length, 0);
+    assert.equal((await services.mailer.list({ to: 'nobody@example.com' })).length, 0);
   });
 
   it('resets the password, signs out other sessions and burns the link', async () => {
     const { c: old, email } = await register();
     const fresh = client();
     assert.deepEqual((await fresh('POST', '/auth/forgot', { email })).json(), { ok: true });
-    const token = linkToken(email);
+    const token = await linkToken(email);
 
     assert.equal((await fresh('POST', '/auth/reset', { token, password: 'short' })).json().error.code, 'weak_password');
     assert.equal((await fresh('POST', '/auth/reset', { token, password: 'n3w-passw0rd' })).statusCode, 200);
@@ -117,7 +117,7 @@ describe('password reset', () => {
 
     assert.equal((await client()('POST', '/auth/login', { email, password: PW })).statusCode, 401);
     assert.equal((await client()('POST', '/auth/login', { email, password: 'n3w-passw0rd' })).statusCode, 200);
-    assert.equal(lastMail(email).purpose, 'password_changed');
+    assert.equal((await lastMail(email)).purpose, 'password_changed');
   });
 });
 
@@ -136,8 +136,8 @@ describe('step-up before revealing card details', () => {
     const start = (await c('POST', '/step-up/start')).json();
     assert.equal(start.method, 'email');
     assert.match(start.destination, /\*/);
-    assert.equal((await c('POST', '/step-up/verify', { code: '000000' === otp(email) ? '111111' : '000000' })).json().error.code, 'invalid_code');
-    assert.equal((await c('POST', '/step-up/verify', { code: otp(email) })).statusCode, 200);
+    assert.equal((await c('POST', '/step-up/verify', { code: '000000' === await otp(email) ? '111111' : '000000' })).json().error.code, 'invalid_code');
+    assert.equal((await c('POST', '/step-up/verify', { code: await otp(email) })).statusCode, 200);
 
     const details = (await c('GET', `/cards/${card.id}/sensitive`)).json();
     assert.match(details.pan, /^[0-9]{16}$/);
@@ -152,7 +152,7 @@ describe('step-up before revealing card details', () => {
   it('locks the code after too many wrong attempts', async () => {
     const { c, email } = await withCard();
     await c('POST', '/step-up/start');
-    const good = otp(email);
+    const good = await otp(email);
     const bad = good === '123456' ? '654321' : '123456';
     for (let i = 0; i < 5; i++) await c('POST', '/step-up/verify', { code: bad });
     assert.equal((await c('POST', '/step-up/verify', { code: good })).json().error.code, 'code_locked');
@@ -179,18 +179,18 @@ describe('step-up before revealing card details', () => {
 
 describe('step-up when email cannot be delivered', () => {
   /** Production-like: no dev outbox, so undelivered mail is unreadable. */
-  function prodLike() {
-    const db = openDatabase(':memory:');
-    app = buildServer({
+  async function prodLike() {
+    const db = await testDb();
+    app = await buildServer({
       apiKey: 'k'.repeat(16),
       logger: false,
       webApp: { cookieSecure: false, devTools: false },
-      services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'))),
+      services: async () => (services = await buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'))),
     });
   }
 
   it('accepts the login password while no SMTP is configured, so an admin can save SMTP settings', async () => {
-    prodLike();
+    await prodLike();
     const a = await admin();
     const smtp = { enabled: true, host: 'smtp.example.com', port: 465, secure: true, user: 'u', from: '' };
     assert.equal((await a.c('POST', '/admin/settings/smtp', smtp)).json().error.code, 'step_up_required');
@@ -201,9 +201,9 @@ describe('step-up when email cannot be delivered', () => {
   });
 
   it('falls back to the password after a failed send, and refuses it while email works', async () => {
-    prodLike();
+    await prodLike();
     const a = await admin();
-    services.settings.set('smtp', { enabled: true, host: '127.0.0.1', port: 1, secure: false, user: '', from: '' }, null);
+    await services.settings.set('smtp', { enabled: true, host: '127.0.0.1', port: 1, secure: false, user: '', from: '' }, null);
     // SMTP is configured: the password is not accepted before a send has failed.
     assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
     assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_failed', methods: ['email'] });
@@ -211,9 +211,9 @@ describe('step-up when email cannot be delivered', () => {
   });
 
   it('never offers the password to users with an authenticator', async () => {
-    prodLike();
+    await prodLike();
     const u = await register(false);
-    services.db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run('x', u.id);
+    await services.db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run('x', u.id);
     assert.deepEqual((await u.c('POST', '/step-up/start')).json(), { method: 'totp', methods: ['totp'] });
     assert.equal((await u.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
   });

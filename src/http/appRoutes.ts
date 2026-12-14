@@ -43,7 +43,7 @@ export function sessionHook(s: Services, isPublic: (url: string) => boolean) {
       return reply.status(415).send({ error: { code: 'json_required', message: 'Content-Type must be application/json' } });
     }
     const token = readCookie(req, SESSION_COOKIE);
-    const info = s.auth.authenticate(token);
+    const info = await s.auth.authenticate(token);
     if (info && token) {
       req.user = info.user;
       req.session = { token, elevatedUntil: info.elevatedUntil };
@@ -53,13 +53,13 @@ export function sessionHook(s: Services, isPublic: (url: string) => boolean) {
 }
 
 /** What a coupon code does for a card of this product / currency / kind (throws when it does not apply). */
-function couponQuoteWith(s: Services, userId: string, code: string | undefined, cur: string, product: CardProduct | null, singleUse: boolean) {
-  const fee = s.fees.issueFee(userId, product?.id ?? null, cur, singleUse);
+async function couponQuoteWith(s: Services, userId: string, code: string | undefined, cur: string, product: CardProduct | null, singleUse: boolean) {
+  const fee = await s.fees.issueFee(userId, product?.id ?? null, cur, singleUse);
   return s.cards.quoteCoupon(userId, code, { currency: cur, productId: product?.id ?? null, fee });
 }
 
-const pricingFor = (s: Services, userId: string, cur: string) => {
-  const p = s.fees.pricing(userId, cur, (prod) => s.providers.issuable(s.cards.channelOf(prod)));
+const pricingFor = async (s: Services, userId: string, cur: string) => {
+  const p = await s.fees.pricing(userId, cur, (prod) => s.providers.issuable(s.cards.channelOf(prod)));
   // What each product can issue: the card kinds it offers (single-use also needs channel support)
   // and the amount range for each kind (the product's own, else the platform default).
   const kinds = (product: CardProduct | null) => {
@@ -76,10 +76,10 @@ const pricingFor = (s: Services, userId: string, cur: string) => {
   return {
     ...p,
     defaults: kinds(null),
-    products: p.products.map((prod) => {
-      const k = kinds(s.fees.getProduct(prod.id));
+    products: await Promise.all(p.products.map(async (prod) => {
+      const k = kinds(await s.fees.getProduct(prod.id));
       return { ...prod, ...k, requireKyc: prod.requireKyc || k.requireKyc };
-    }),
+    })),
   };
 };
 
@@ -152,8 +152,8 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     if (!u.emailVerified) throw new AppError(403, 'email_not_verified', '请先验证邮箱');
     return u;
   };
-  const ownCard = (req: FastifyRequest, id: string): Card => {
-    const card = s.cards.get(id);
+  const ownCard = async (req: FastifyRequest, id: string): Promise<Card> => {
+    const card = await s.cards.get(id);
     if (card.userId !== me(req).id) throw notFound('Card');
     return card;
   };
@@ -172,12 +172,12 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     return { user };
   });
   app.post('/auth/logout', async (req, reply) => {
-    s.auth.logout(readCookie(req, SESSION_COOKIE));
+    await s.auth.logout(readCookie(req, SESSION_COOKIE));
     clearSession(reply);
     return { ok: true };
   });
 
-  app.post('/auth/verify-email', async (req) => ({ user: s.auth.verifyEmail(linkToken.parse(req.body).token) }));
+  app.post('/auth/verify-email', async (req) => ({ user: await s.auth.verifyEmail(linkToken.parse(req.body).token) }));
   app.post('/auth/forgot', async (req) => {
     const { email } = z.object({ email: z.email('请输入有效的邮箱') }).parse(req.body);
     await s.auth.requestPasswordReset(email, req.ip);
@@ -213,7 +213,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     if ('securityPassword' in body) return s.auth.verifyStepUpSecurityPassword(me(req), req.session!.token, body.securityPassword);
     return 'password' in body
       ? s.auth.verifyStepUpPassword(me(req), req.session!.token, body.password)
-      : s.auth.verifyStepUp(me(req), req.session!.token, body.code, body.method);
+      : await s.auth.verifyStepUp(me(req), req.session!.token, body.code, body.method);
   });
   // Second password (二次密码): another way to pass step-up, set and removed after a step-up.
   app.post('/2fa/security-password', async (req) => {
@@ -223,16 +223,16 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   });
   app.post('/2fa/security-password/remove', async (req) => {
     if (!isElevated(req)) throw stepUpRequired();
-    return { user: s.auth.removeSecurityPassword(me(req)) };
+    return { user: await s.auth.removeSecurityPassword(me(req)) };
   });
   app.post('/2fa/totp/setup', async (req) => {
     if (!isElevated(req)) throw stepUpRequired();
     return s.auth.beginTotpSetup(me(req));
   });
-  app.post('/2fa/totp/confirm', async (req) => ({ user: s.auth.confirmTotpSetup(me(req), req.session!.token, code.parse(req.body).code) }));
+  app.post('/2fa/totp/confirm', async (req) => ({ user: await s.auth.confirmTotpSetup(me(req), req.session!.token, code.parse(req.body).code) }));
   app.post('/2fa/totp/disable', async (req) => {
     if (!isElevated(req)) throw stepUpRequired();
-    return { user: s.auth.disableTotp(me(req)) };
+    return { user: await s.auth.disableTotp(me(req)) };
   });
 
   /**
@@ -240,7 +240,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
    * identity too, `issuer` says where that stands (and carries a liveness link when one is asked for).
    */
   async function kycView(userId: string, fresh = false) {
-    const k = s.kyc.state(userId);
+    const k = await s.kyc.state(userId);
     return k.status === 'APPROVED' ? { ...k, issuer: await s.cardholders.issuerVerification(userId, { fresh }) } : k;
   }
 
@@ -250,19 +250,19 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     return {
       user,
       elevatedUntil: isElevated(req) ? req.session!.elevatedUntil : null,
-      cardholder: s.cardholders.active(user.id),
+      cardholder: await s.cardholders.active(user.id),
       kyc: await kycView(user.id),
-      balances: s.wallet.balances(user.id),
+      balances: await s.wallet.balances(user.id),
       features: {
         devTools: opts.devTools,
         // Per product in /pricing (walletCards); this is "any channel that can issue supports it".
         walletCards: s.channels.issuableNames().some((n) => s.providers.get(n).remoteAuth !== undefined),
         deposits: s.deposits.options().available,
       },
-      cardQuota: s.cards.cardQuota(user.id),
+      cardQuota: await s.cards.cardQuota(user.id),
       // Users an admin made a referrer (分佣者) see their referral panel.
-      referral: ((r) => (r.commissionBps !== null || r.referrals > 0 ? { commissionBps: r.commissionBps, referrals: r.referrals, earned: r.earned } : null))(s.referrals.info(user.id)),
-      currencies: { card: s.settings.get('currencies').card, deposit: s.deposits.options().currencies },
+      referral: ((r) => (r.commissionBps !== null || r.referrals > 0 ? { commissionBps: r.commissionBps, referrals: r.referrals, earned: r.earned } : null))(await s.referrals.info(user.id)),
+      currencies: { card: (s.settings.get('currencies')).card, deposit: s.deposits.options().currencies },
     };
   });
   // Real-name verification (optional, platform-level): reviewed by staff, then pushed to every channel.
@@ -283,12 +283,12 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
       delete addr.state;
     }
     if (identity.identification.expiryDate <= new Date().toISOString().slice(0, 10)) throw new AppError(400, 'kyc_document_expired', '证件已过期');
-    s.kyc.submit(user.id, identity, documents.map((d) => ({ kind: d.kind, data: Buffer.from(d.data, 'base64') })));
+    await s.kyc.submit(user.id, identity, documents.map((d) => ({ kind: d.kind, data: Buffer.from(d.data, 'base64') })));
     return reply.status(201).send(await kycView(user.id));
   });
   app.post('/cardholder/refresh', async (req) => {
     const user = me(req);
-    const ch = s.cardholders.active(user.id);
+    const ch = await s.cardholders.active(user.id);
     if (!ch) throw notFound('Cardholder');
     const cardholder = await s.cardholders.refresh(ch.id);
     return { cardholder, kyc: await kycView(user.id, true) };
@@ -300,21 +300,21 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   });
 
   // ---------- cards ----------
-  app.get('/cards', async (req) => ({ items: s.cards.listByUser(me(req).id) }));
+  app.get('/cards', async (req) => ({ items: await s.cards.listByUser(me(req).id) }));
   app.post('/cards', async (req, reply) => {
     const user = verified(req);
     const body = issueCard.parse(req.body);
-    if (!(s.settings.get('currencies').card as readonly string[]).includes(body.currency)) {
+    if (!((s.settings.get('currencies')).card as readonly string[]).includes(body.currency)) {
       throw new AppError(400, 'currency_unsupported', `暂不支持开 ${body.currency} 卡`);
     }
     // The product decides the channel. No KYC needed to start: a cardholder is created on that
     // channel on first issue (real-name if the user passed platform KYC, else non-personalized).
-    const product = s.cards.resolveProduct(body.productId);
-    if (product?.requireKyc && s.kyc.state(user.id).status !== 'APPROVED') {
+    const product = await s.cards.resolveProduct(body.productId);
+    if (product?.requireKyc && (await s.kyc.state(user.id)).status !== 'APPROVED') {
       throw new AppError(403, 'kyc_required', `「${product.name}」需要完成实名认证后才能开卡`);
     }
     // A bad coupon is refused before anything is created upstream (checked again when issuing).
-    couponQuote(user.id, body.couponCode, body.currency, product, Boolean(body.singleUse));
+    await couponQuote(user.id, body.couponCode, body.currency, product, Boolean(body.singleUse));
     const ch = await s.cardholders.ensureForUser(user.id, user.email, s.cards.channelOf(product));
     const card = await s.cards.issue(user.id, { ...body, productId: product?.id, cardholderId: ch.id, createdBy: user.email });
     return reply.status(201).send(card);
@@ -322,8 +322,8 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   /** Preview a card-issue coupon for the card being configured. */
   app.get('/coupons/check', async (req) => {
     const q = z.object({ code: z.string().trim().min(1, '请输入券码').max(40), currency, productId: z.uuid().optional(), singleUse: z.enum(['0', '1']).optional() }).parse(req.query);
-    const product = s.cards.resolveProduct(q.productId);
-    const quote = couponQuote(me(req).id, q.code, q.currency, product, q.singleUse === '1')!;
+    const product = await s.cards.resolveProduct(q.productId);
+    const quote = (await couponQuote(me(req).id, q.code, q.currency, product, q.singleUse === '1'))!;
     const c = quote.coupon;
     return {
       code: c.code, name: c.name, discountType: c.discountType, amount: c.amount, percentBps: c.percentBps, currency: c.currency,
@@ -333,35 +333,35 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   /** The signed-in user's referrals and commission (for users an admin made a referrer). */
   app.get('/referrals', async (req) => {
     const user = me(req);
-    const info = s.referrals.info(user.id);
+    const info = await s.referrals.info(user.id);
     return {
       commissionBps: info.commissionBps,
       referrals: info.referrals,
       earned: info.earned,
-      users: s.referrals.referralsOf(user.id, 50).map((u) => ({ email: maskEmail(u.email), referredAt: u.referredAt, earned: u.earned })),
-      commissions: (s.referrals.commissionsOf(user.id, 50) as Array<Record<string, unknown>>).map(({ userId: _u, cardId: _c, userEmail, ...c }) => ({ ...c, userEmail: maskEmail(String(userEmail)) })),
-      coupons: s.coupons.list().filter((c) => c.referrerId === user.id && c.enabled).map((c) => ({ code: c.code, name: c.name, discountType: c.discountType, amount: c.amount, percentBps: c.percentBps, currency: c.currency, used: c.used, maxUses: c.maxUses, expiresAt: c.expiresAt })),
+      users: (await s.referrals.referralsOf(user.id, 50)).map((u) => ({ email: maskEmail(u.email), referredAt: u.referredAt, earned: u.earned })),
+      commissions: (await s.referrals.commissionsOf(user.id, 50) as Array<Record<string, unknown>>).map(({ userId: _u, cardId: _c, userEmail, ...c }) => ({ ...c, userEmail: maskEmail(String(userEmail)) })),
+      coupons: (await s.coupons.list()).filter((c) => c.referrerId === user.id && c.enabled).map((c) => ({ code: c.code, name: c.name, discountType: c.discountType, amount: c.amount, percentBps: c.percentBps, currency: c.currency, used: c.used, maxUses: c.maxUses, expiresAt: c.expiresAt })),
     };
   });
   app.get('/cards/:id', async (req) => ownCard(req, idParam.parse(req.params).id));
-  app.post('/cards/:id/freeze', async (req) => s.cards.freeze(ownCard(req, idParam.parse(req.params).id).id));
-  app.post('/cards/:id/unfreeze', async (req) => s.cards.unfreeze(ownCard(req, idParam.parse(req.params).id).id));
-  app.post('/cards/:id/close', async (req) => s.cards.close(ownCard(req, idParam.parse(req.params).id).id));
+  app.post('/cards/:id/freeze', async (req) => s.cards.freeze((await ownCard(req, idParam.parse(req.params).id)).id));
+  app.post('/cards/:id/unfreeze', async (req) => s.cards.unfreeze((await ownCard(req, idParam.parse(req.params).id)).id));
+  app.post('/cards/:id/close', async (req) => s.cards.close((await ownCard(req, idParam.parse(req.params).id)).id));
   app.post('/cards/:id/top-up', async (req) => {
-    const card = ownCard(req, idParam.parse(req.params).id);
+    const card = await ownCard(req, idParam.parse(req.params).id);
     return s.cards.topUp(card.id, z.object({ amount: minor.positive() }).parse(req.body).amount);
   });
-  app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(ownCard(req, idParam.parse(req.params).id).id));
+  app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits((await ownCard(req, idParam.parse(req.params).id)).id));
   app.get('/cards/:id/sensitive', async (req, reply) => {
-    const card = ownCard(req, idParam.parse(req.params).id);
+    const card = await ownCard(req, idParam.parse(req.params).id);
     // Card number / CVV only after a fresh second factor (5 min window).
     if (!isElevated(req)) throw stepUpRequired();
     // Either a one-minute secure-iframe URL (preferred) or raw details: never cache either.
     reply.header('Cache-Control', 'no-store').header('Pragma', 'no-cache');
     return s.cards.detailsDisplay(card.id, { lang: 'zh' });
   });
-  app.get('/cards/:id/transactions', async (req) => ({ items: s.transactions.listByCard(ownCard(req, idParam.parse(req.params).id).id) }));
-  app.post('/cards/:id/sync', async (req) => s.transactions.syncCard(ownCard(req, idParam.parse(req.params).id).id));
+  app.get('/cards/:id/transactions', async (req) => ({ items: await s.transactions.listByCard((await ownCard(req, idParam.parse(req.params).id)).id) }));
+  app.post('/cards/:id/sync', async (req) => s.transactions.syncCard((await ownCard(req, idParam.parse(req.params).id)).id));
 
   // ---------- wallet top-up (payment gateway) ----------
   /** Payer IP for gateways that want one (EPay mapi). Informational only, so proxy headers are fine. */
@@ -370,20 +370,20 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     return [h('cf-connecting-ip'), h('x-real-ip'), h('x-forwarded-for'), req.ip].find((v) => isIP(v)) ?? '127.0.0.1';
   };
   app.get('/deposits/options', async () => s.deposits.options());
-  app.get('/deposits', async (req) => ({ items: s.deposits.listByUser(me(req).id) }));
+  app.get('/deposits', async (req) => ({ items: await s.deposits.listByUser(me(req).id) }));
   app.post('/deposits', async (req, reply) => {
     const user = verified(req);
     const body = z.object({ currency, amount: minor.positive().max(1_000_000_000), method: z.string().max(60).optional() }).parse(req.body);
     const device = /Mobile|Android|iPhone|iPad/i.test(String(req.headers['user-agent'] ?? '')) ? 'mobile' : 'pc';
     return reply.status(201).send(await s.deposits.create(user.id, body.currency, body.amount, body.method, { ip: payerIp(req), device }));
   });
-  const ownDeposit = (req: FastifyRequest) => {
-    const order = s.deposits.get(idParam.parse(req.params).id);
+  const ownDeposit = async (req: FastifyRequest) => {
+    const order = await s.deposits.get(idParam.parse(req.params).id);
     if (order.userId !== me(req).id) throw notFound('Deposit order');
     return order;
   };
   app.get('/deposits/:id', async (req) => {
-    const order = ownDeposit(req);
+    const order = await ownDeposit(req);
     const payQr = order.status === 'PENDING' && order.payAddress
       ? `data:image/svg+xml;base64,${Buffer.from(await QRCode.toString(order.payAddress, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' })).toString('base64')}`
       : null;
@@ -392,9 +392,9 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
 
   app.get('/transactions', async (req) => {
     const user = me(req);
-    const cards = new Map(s.cards.listByUser(user.id).map((c) => [c.id, c]));
+    const cards = new Map((await s.cards.listByUser(user.id)).map((c) => [c.id, c]));
     return {
-      items: s.transactions.listByUser(user.id).map((t) => ({ ...t, card: { nickname: cards.get(t.cardId)?.nickname ?? null, maskedPan: cards.get(t.cardId)?.maskedPan ?? null } })),
+      items: (await s.transactions.listByUser(user.id)).map((t) => ({ ...t, card: { nickname: cards.get(t.cardId)?.nickname ?? null, maskedPan: cards.get(t.cardId)?.maskedPan ?? null } })),
     };
   });
 
@@ -405,7 +405,7 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
       return s.devtools.deposit(me(req).id, body.currency, body.amount);
     });
     app.post('/dev/cards/:id/simulate', async (req) => {
-      const card = ownCard(req, idParam.parse(req.params).id);
+      const card = await ownCard(req, idParam.parse(req.params).id);
       const body = z
         .object({
           amount: minor.positive(),
@@ -419,11 +419,11 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     });
     // Mock gateway only: pretend the payment arrived.
     app.post('/dev/deposits/:id/simulate-paid', async (req) => {
-      const order = ownDeposit(req);
+      const order = await ownDeposit(req);
       if (order.gateway !== 'mock') throw new AppError(400, 'not_mock', '只有模拟支付订单可以模拟到账');
       return s.deposits.markPaid(order.id, { txId: `dev-${randomUUID().slice(0, 8)}`, paidBy: 'gateway' });
     });
     // Local mail viewer: no SMTP in dev, so verification / reset / OTP emails are read here.
-    app.get('/dev/outbox', async (req) => ({ items: s.mailer.list({ to: me(req).email, limit: 20 }) }));
+    app.get('/dev/outbox', async (req) => ({ items: await s.mailer.list({ to: me(req).email, limit: 20 }) }));
   }
 }

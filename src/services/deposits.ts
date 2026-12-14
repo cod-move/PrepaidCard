@@ -198,10 +198,10 @@ export class DepositService {
    * The payer came back from the gateway. Gateways that sign the return parameters (EPay) get them
    * processed like a callback, so a lost notification does not leave a paid order pending. Never throws.
    */
-  handleReturn(gatewayName: string, orderId: string, query: string): string {
+  async handleReturn(gatewayName: string, orderId: string, query: string): Promise<string> {
     if (query) {
       try {
-        this.handleNotification(gatewayName, query);
+        await this.handleNotification(gatewayName, query);
       } catch (err) {
         this.log.warn({ orderId, gateway: gatewayName, err: err instanceof Error ? err.message : String(err) }, 'deposit return not applied');
       }
@@ -214,8 +214,8 @@ export class DepositService {
   }
 
   /** Price a top-up: `credit` is what should land in the wallet, `amount` what the user pays. */
-  quote(userId: string, currency: string, credit: number): { credit: number; fee: number; amount: number } {
-    const { gross, fee } = this.fees?.depositQuote(userId, currency.toUpperCase(), credit) ?? { gross: credit, fee: 0 };
+  async quote(userId: string, currency: string, credit: number): Promise<{ credit: number; fee: number; amount: number }> {
+    const { gross, fee } = await this.fees?.depositQuote(userId, currency.toUpperCase(), credit) ?? { gross: credit, fee: 0 };
     return { credit, fee, amount: gross };
   }
 
@@ -234,17 +234,17 @@ export class DepositService {
     if (!Number.isSafeInteger(credit) || credit < lim.minAmount || credit > lim.maxAmount) {
       throw new AppError(400, 'amount_out_of_range', '到账金额超出允许范围');
     }
-    const { amount, fee } = this.quote(userId, cur, credit);
+    const { amount, fee } = await this.quote(userId, cur, credit);
 
     const id = randomUUID();
     const now = nowIso();
-    transaction(this.db, () => {
-      this.expireStale(userId);
+    await transaction(this.db, async () => {
+      await this.expireStale(userId);
       const open = Number(
-        (this.db.prepare(`SELECT COUNT(*) AS n FROM deposit_orders WHERE user_id = ? AND status IN ('CREATING', 'PENDING')`).get(userId) as { n: number }).n,
+        (await this.db.prepare(`SELECT COUNT(*) AS n FROM deposit_orders WHERE user_id = ? AND status IN ('CREATING', 'PENDING')`).get(userId) as { n: number }).n,
       );
       if (open >= MAX_OPEN_ORDERS) throw new AppError(429, 'too_many_open_orders', '未完成的充值订单太多，请先完成或等待过期');
-      this.db
+      await this.db
         .prepare(`INSERT INTO deposit_orders (id, user_id, gateway, currency, amount, fee, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'CREATING', ?, ?)`)
         .run(id, userId, g.name, cur, amount, fee, now, now);
     });
@@ -261,7 +261,7 @@ export class DepositService {
         ...(payer.ip ? { clientIp: payer.ip } : {}),
         ...(payer.device ? { device: payer.device } : {}),
       });
-      this.db
+      await this.db
         .prepare(
           `UPDATE deposit_orders SET status = 'PENDING', provider_trade_id = ?, pay_url = ?, pay_address = ?, pay_amount = ?, pay_method = ?,
                   expires_at = ?, updated_at = ? WHERE id = ? AND status = 'CREATING'`,
@@ -269,30 +269,30 @@ export class DepositService {
         .run(p.providerTradeId, p.payUrl, p.payAddress, p.payAmount, p.payMethod, p.expiresAt, nowIso(), id);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      this.db.prepare(`UPDATE deposit_orders SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ? AND status = 'CREATING'`).run(reason.slice(0, 500), nowIso(), id);
+      await this.db.prepare(`UPDATE deposit_orders SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ? AND status = 'CREATING'`).run(reason.slice(0, 500), nowIso(), id);
       if (err instanceof PaymentGatewayError) throw new AppError(err.retryable ? 503 : 424, 'gateway_error', err.message);
       throw err;
     }
     return this.get(id);
   }
 
-  get(id: string): DepositOrder {
-    const row = this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(id) as Row | undefined;
+  async get(id: string): Promise<DepositOrder> {
+    const row = await this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(id) as Row | undefined;
     if (!row) throw notFound('Deposit order');
     if (isStale(row)) {
-      this.expireOne(row.id);
+      await this.expireOne(row.id);
       return this.get(id);
     }
     return toOrder(row);
   }
 
-  listByUser(userId: string, limit = 50): DepositOrder[] {
-    this.expireStale(userId);
-    return (this.db.prepare('SELECT * FROM deposit_orders WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(userId, limit) as unknown as Row[]).map(toOrder);
+  async listByUser(userId: string, limit = 50): Promise<DepositOrder[]> {
+    await this.expireStale(userId);
+    return (await this.db.prepare('SELECT * FROM deposit_orders WHERE user_id = ? ORDER BY created_at DESC, seq DESC LIMIT ?').all(userId, limit) as unknown as Row[]).map(toOrder);
   }
 
-  list(filter: { status?: string; q?: string; limit?: number; offset?: number } = {}): { items: Array<DepositOrder & { userEmail: string }>; total: number } {
-    this.expireStale();
+  async list(filter: { status?: string; q?: string; limit?: number; offset?: number } = {}): Promise<{ items: Array<DepositOrder & { userEmail: string }>; total: number }> {
+    await this.expireStale();
     const where: string[] = [];
     const args: Array<string | number> = [];
     if (filter.status) {
@@ -300,27 +300,27 @@ export class DepositService {
       args.push(filter.status);
     }
     if (filter.q) {
-      where.push('(u.email LIKE ? OR d.id = ? OR d.provider_trade_id = ? OR d.tx_id = ?)');
+      where.push('(u.email ILIKE ? OR d.id = ? OR d.provider_trade_id = ? OR d.tx_id = ?)');
       args.push(`%${filter.q.toLowerCase()}%`, filter.q, filter.q, filter.q);
     }
     const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM deposit_orders d JOIN users u ON u.id = d.user_id ${w}`).get(...args) as { n: number }).n);
-    const rows = this.db
-      .prepare(`SELECT d.*, u.email AS user_email FROM deposit_orders d JOIN users u ON u.id = d.user_id ${w} ORDER BY d.created_at DESC, d.rowid DESC LIMIT ? OFFSET ?`)
+    const total = Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM deposit_orders d JOIN users u ON u.id = d.user_id ${w}`).get(...args) as { n: number }).n);
+    const rows = await this.db
+      .prepare(`SELECT d.*, u.email AS user_email FROM deposit_orders d JOIN users u ON u.id = d.user_id ${w} ORDER BY d.created_at DESC, d.seq DESC LIMIT ? OFFSET ?`)
       .all(...args, filter.limit ?? 50, filter.offset ?? 0) as unknown as Array<Row & { user_email: string }>;
     return { items: rows.map((r) => ({ ...toOrder(r), userEmail: r.user_email })), total };
   }
 
   /** Gateway callback. Returns the body to acknowledge with. Throws on bad signature / mismatching data. */
-  handleNotification(gatewayName: string, rawBody: string): string {
+  async handleNotification(gatewayName: string, rawBody: string): Promise<string> {
     const g = this.gateway(gatewayName);
-    const n = g.parseNotification(rawBody, (orderId) => {
-      const row = this.db.prepare('SELECT currency, amount, pay_amount FROM deposit_orders WHERE id = ?').get(orderId) as
+    const n = await g.parseNotification(rawBody, async (orderId) => {
+      const row = await this.db.prepare('SELECT currency, amount, pay_amount FROM deposit_orders WHERE id = ?').get(orderId) as
         | { currency: string; amount: number; pay_amount: string | null }
         | undefined;
       return row ? { currency: row.currency, amount: Number(row.amount), payAmount: row.pay_amount } : undefined;
     });
-    const row = this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(n.orderId) as Row | undefined;
+    const row = await this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(n.orderId) as Row | undefined;
     if (!row || row.gateway !== g.name) throw new AppError(404, 'order_not_found', 'Unknown deposit order');
     if (row.provider_trade_id && n.providerTradeId && row.provider_trade_id !== n.providerTradeId) {
       throw new AppError(409, 'trade_mismatch', 'trade_id does not match the order');
@@ -332,10 +332,10 @@ export class DepositService {
         this.log.warn({ orderId: row.id, expected: row.amount, got: n.amount }, 'deposit callback amount mismatch');
         throw new AppError(409, 'amount_mismatch', 'Paid amount does not match the order');
       }
-      this.markPaid(row.id, { txId: n.txId, payAmount: n.payAmount, paidBy: 'gateway', providerTradeId: n.providerTradeId || null });
+      await this.markPaid(row.id, { txId: n.txId, payAmount: n.payAmount, paidBy: 'gateway', providerTradeId: n.providerTradeId || null });
       this.log.info({ orderId: row.id, txId: n.txId }, 'deposit paid');
     } else if (n.status === 'EXPIRED') {
-      this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status IN ('CREATING', 'PENDING')`).run(nowIso(), row.id);
+      await this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status IN ('CREATING', 'PENDING')`).run(nowIso(), row.id);
     }
     return g.ackBody;
   }
@@ -344,14 +344,14 @@ export class DepositService {
    * Credit the order (idempotent). Used by the verified gateway callback, the dev simulator, and
    * admins confirming a payment manually (paidBy = admin id).
    */
-  markPaid(id: string, info: { txId?: string | null; payAmount?: string | null; paidBy: string; providerTradeId?: string | null }): { order: DepositOrder; deposit: DepositResult } {
-    const deposit = transaction(this.db, () => {
-      const row = this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(id) as Row | undefined;
+  async markPaid(id: string, info: { txId?: string | null; payAmount?: string | null; paidBy: string; providerTradeId?: string | null }): Promise<{ order: DepositOrder; deposit: DepositResult }> {
+    const deposit = await transaction(this.db, async () => {
+      const row = await this.db.prepare('SELECT * FROM deposit_orders WHERE id = ?').get(id) as Row | undefined;
       if (!row) throw notFound('Deposit order');
       // Any non-PAID state (even FAILED: e.g. our create call timed out after the gateway accepted it)
       // is credited — a verified callback means the money arrived.
       if (row.status !== 'PAID') {
-        this.db
+        await this.db
           .prepare(
             `UPDATE deposit_orders SET status = 'PAID', tx_id = COALESCE(?, tx_id), pay_amount = COALESCE(?, pay_amount),
                     provider_trade_id = COALESCE(NULLIF(provider_trade_id, ''), ?), paid_at = ?, paid_by = ?, updated_at = ? WHERE id = ?`,
@@ -360,20 +360,20 @@ export class DepositService {
       }
       return this.wallet.depositInTransaction(row.user_id, row.currency, Number(row.amount), `deposit:${row.id}`, row.fee === null ? undefined : Number(row.fee));
     });
-    return { order: this.get(id), deposit };
+    return { order: await this.get(id), deposit };
   }
 
-  private expireStale(userId?: string): void {
+  private async expireStale(userId?: string): Promise<void> {
     const now = nowIso();
     if (userId) {
-      this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE user_id = ? AND status = 'PENDING' AND expires_at IS NOT NULL AND expires_at < ?`).run(now, userId, graceCutoff());
+      await this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE user_id = ? AND status = 'PENDING' AND expires_at IS NOT NULL AND expires_at < ?`).run(now, userId, graceCutoff());
     } else {
-      this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE status = 'PENDING' AND expires_at IS NOT NULL AND expires_at < ?`).run(now, graceCutoff());
+      await this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE status = 'PENDING' AND expires_at IS NOT NULL AND expires_at < ?`).run(now, graceCutoff());
     }
   }
 
-  private expireOne(id: string): void {
-    this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status = 'PENDING'`).run(nowIso(), id);
+  private async expireOne(id: string): Promise<void> {
+    await this.db.prepare(`UPDATE deposit_orders SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status = 'PENDING'`).run(nowIso(), id);
   }
 }
 

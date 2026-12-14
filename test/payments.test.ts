@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices, type Services } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { bepusdtSign } from '../src/payments/bepusdt.ts';
 import { epaySign } from '../src/payments/epay.ts';
@@ -59,13 +59,13 @@ after(() => fake.close());
 
 let app: FastifyInstance;
 let services: Services;
-beforeEach(() => {
-  const db = openDatabase(':memory:');
-  app = buildServer({
+beforeEach(async () => {
+  const db = await testDb();
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
+    services: async () => (services = await buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
   });
 });
 
@@ -84,24 +84,24 @@ function client() {
   };
 }
 type Client = ReturnType<typeof client>;
-const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+const lastMail = async (to: string) => (await services.mailer.list({ to, limit: 1 }))[0]!;
 
 async function register() {
   const c = client();
   const email = `${randomUUID()}@example.com`;
   const res = await c('POST', '/auth/register', { email, password: 'passw0rd!' });
-  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1]!;
+  const token = /token=([A-Za-z0-9_-]+)/.exec((await lastMail(email)).bodyText!)![1]!;
   await c('POST', '/auth/verify-email', { token });
   return { c, email, id: res.json().user.id as string };
 }
 async function stepUp(c: Client, email: string) {
   await c('POST', '/step-up/start');
-  const code = /([0-9]{6})/.exec(lastMail(email).bodyText!)![1]!;
+  const code = /([0-9]{6})/.exec((await lastMail(email)).bodyText!)![1]!;
   assert.equal((await c('POST', '/step-up/verify', { code })).statusCode, 200);
 }
 async function admin() {
   const a = await register();
-  services.users.setRole(a.id, 'admin');
+  await services.users.setRole(a.id, 'admin');
   await stepUp(a.c, a.email);
   return a;
 }
@@ -134,18 +134,18 @@ describe('admin settings', () => {
     assert.equal(res.json().smtp.hasPassword, true);
     assert.equal(res.json().smtp.activeSource, 'settings');
     assert.ok(!res.body.includes('s3cret!'));
-    const stored = (services.db.prepare(`SELECT value_json FROM settings WHERE key = 'smtp'`).get() as { value_json: string }).value_json;
+    const stored = (await services.db.prepare(`SELECT value_json FROM settings WHERE key = 'smtp'`).get() as { value_json: string }).value_json;
     assert.ok(!stored.includes('s3cret!'));
     assert.equal(services.settings.secret('smtp', 'password'), 's3cret!');
     // Omitting the password keeps it.
     await a.c('POST', '/admin/settings/smtp', { enabled: true, host: 'smtp2.example.com', port: 465, secure: true, user: 'mailer', from: '' });
     assert.equal(services.settings.secret('smtp', 'password'), 's3cret!');
-    assert.ok(!JSON.stringify(services.admin.auditLog().items).includes('s3cret!'));
+    assert.ok(!JSON.stringify((await services.admin.auditLog()).items).includes('s3cret!'));
   });
 
   it('requires step-up for settings', async () => {
     const a = await register();
-    services.users.setRole(a.id, 'admin');
+    await services.users.setRole(a.id, 'admin');
     assert.equal((await a.c('POST', '/admin/settings/cards', { defaultMaxCards: 3 })).json().error.code, 'step_up_required');
   });
 });
@@ -191,7 +191,7 @@ describe('card limits', () => {
 
     // Per-user override for one kind leaves the other alone; null goes back to the default.
     await a.c('POST', `/admin/users/${u.id}/max-cards`, { maxSingleUseCards: 3 });
-    assert.equal(services.users.get(u.id).maxCards, null);
+    assert.equal((await services.users.get(u.id)).maxCards, null);
     assert.equal((await issue(true)).statusCode, 201);
     assert.equal((await issue()).statusCode, 409);
     await a.c('POST', `/admin/users/${u.id}/max-cards`, { maxCards: 2, maxSingleUseCards: null });

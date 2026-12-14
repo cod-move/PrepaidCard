@@ -105,7 +105,7 @@ export class Mailer {
 
   /** Admin "send test email": unlike send(), reports the SMTP error to the caller. */
   async sendTest(to: string, appName: string): Promise<void> {
-    const t = this.current();
+    const t = await this.current();
     if (!t) throw new Error('未配置 SMTP');
     const subject = `${appName} SMTP 测试邮件`;
     const id = randomUUID();
@@ -113,16 +113,16 @@ export class Mailer {
       await t.transport.sendMail({ from: t.from, to, subject, text: `这是一封测试邮件，收到即表示 SMTP 配置可用。
 
 ${nowIso()}` });
-      this.record(id, { to, subject, purpose: 'smtp_test' }, 'SENT', null, null);
+      await this.record(id, { to, subject, purpose: 'smtp_test' }, 'SENT', null, null);
     } catch (err) {
       const message = String(err instanceof Error ? err.message : err).slice(0, 500);
-      this.record(id, { to, subject, purpose: 'smtp_test' }, 'FAILED', message, null);
+      await this.record(id, { to, subject, purpose: 'smtp_test' }, 'FAILED', message, null);
       throw new Error(message);
     }
   }
 
-  private record(id: string, msg: Pick<MailMessage, 'to' | 'subject' | 'purpose' | 'userId'>, status: OutboxEntry['status'], error: string | null, body: string | null) {
-    this.db
+  private async record(id: string, msg: Pick<MailMessage, 'to' | 'subject' | 'purpose' | 'userId'>, status: OutboxEntry['status'], error: string | null, body: string | null) {
+    await this.db
       .prepare('INSERT INTO email_outbox (id, user_id, to_email, purpose, subject, body_text, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, msg.userId ?? null, msg.to, msg.purpose, msg.subject, body, status, error, nowIso());
   }
@@ -134,28 +134,28 @@ ${nowIso()}` });
   async send(msg: MailMessage): Promise<OutboxEntry['status']> {
     const id = randomUUID();
     const insert = (status: OutboxEntry['status'], error: string | null, body: string | null) => this.record(id, msg, status, error, body);
-    const t = this.current();
+    const t = await this.current();
     if (!t) {
-      insert('LOGGED', null, msg.text);
+      await insert('LOGGED', null, msg.text);
       this.log.info({ to: msg.to, purpose: msg.purpose }, 'email logged to outbox (no SMTP configured)');
       return 'LOGGED';
     }
     try {
       await t.transport.sendMail({ from: t.from, to: msg.to, subject: msg.subject, text: msg.text });
-      insert('SENT', null, null);
+      await insert('SENT', null, null);
       return 'SENT';
     } catch (err) {
-      insert('FAILED', String(err instanceof Error ? err.message : err).slice(0, 500), null);
+      await insert('FAILED', String(err instanceof Error ? err.message : err).slice(0, 500), null);
       this.log.error({ err, to: msg.to, purpose: msg.purpose }, 'email delivery failed');
       return 'FAILED';
     }
   }
 
-  list(opts: { to?: string; limit?: number } = {}): OutboxEntry[] {
+  async list(opts: { to?: string; limit?: number } = {}): Promise<OutboxEntry[]> {
     const limit = Math.min(opts.limit ?? 50, 200);
     const rows = opts.to
-      ? this.db.prepare('SELECT * FROM email_outbox WHERE to_email = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(opts.to, limit)
-      : this.db.prepare('SELECT * FROM email_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?').all(limit);
+      ? await this.db.prepare('SELECT * FROM email_outbox WHERE to_email = ? ORDER BY created_at DESC, seq DESC LIMIT ?').all(opts.to, limit)
+      : await this.db.prepare('SELECT * FROM email_outbox ORDER BY created_at DESC, seq DESC LIMIT ?').all(limit);
     return (rows as unknown as Row[]).map(toEntry);
   }
 }

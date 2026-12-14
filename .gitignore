@@ -4,4 +4,5 @@ data/*.db-*
 .env
 data/mock-issuer*.json
 data/backup-*/
+data/pg/
 .claude/

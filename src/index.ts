@@ -2,7 +2,7 @@ import { buildApp } from './app.ts';
 import { loadConfig } from './config.ts';
 
 const config = loadConfig();
-const { server } = buildApp(config);
+const { server } = await buildApp(config);
 
 const shutdown = async (signal: string) => {
   server.log.info({ signal }, 'shutting down');

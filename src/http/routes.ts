@@ -88,17 +88,17 @@ const userParam = z.object({ userId: z.uuid() });
 
 export function registerApiRoutes(app: FastifyInstance, s: Services): void {
   // Users & balances
-  app.post('/users', async (req, reply) => reply.status(201).send(s.users.create(createUser.parse(req.body).email)));
+  app.post('/users', async (req, reply) => reply.status(201).send(await s.users.create(createUser.parse(req.body).email)));
   app.get('/users/:userId', async (req) => s.users.get(userParam.parse(req.params).userId));
   app.get('/users/:userId/balances', async (req) => {
     const { userId } = userParam.parse(req.params);
-    s.users.get(userId);
-    return { balances: s.wallet.balances(userId) };
+    await s.users.get(userId);
+    return { balances: await s.wallet.balances(userId) };
   });
   // NOTE: in production, deposits come from your payment/top-up pipeline, not from clients.
   app.post('/users/:userId/deposits', async (req) => {
     const { userId } = userParam.parse(req.params);
-    s.users.get(userId);
+    await s.users.get(userId);
     const body = deposit.parse(req.body);
     return s.wallet.deposit(userId, body.currency, body.amount, body.reference);
   });
@@ -110,7 +110,7 @@ export function registerApiRoutes(app: FastifyInstance, s: Services): void {
     if (provider && !s.providers.has(provider)) throw new AppError(400, 'unknown_provider', `Provider ${provider} is not enabled`);
     return reply.status(201).send(await s.cardholders.create(userId, input, provider));
   });
-  app.get('/users/:userId/cardholders', async (req) => ({ items: s.cardholders.listByUser(userParam.parse(req.params).userId) }));
+  app.get('/users/:userId/cardholders', async (req) => ({ items: await s.cardholders.listByUser(userParam.parse(req.params).userId) }));
   app.get('/cardholders/:id', async (req) => s.cardholders.get(idParam.parse(req.params).id));
   app.post('/cardholders/:id/refresh', async (req) => s.cardholders.refresh(idParam.parse(req.params).id));
 
@@ -120,7 +120,7 @@ export function registerApiRoutes(app: FastifyInstance, s: Services): void {
     const card = await s.cards.issue(userId, issueCard.parse(req.body));
     return reply.status(201).send(card);
   });
-  app.get('/users/:userId/cards', async (req) => ({ items: s.cards.listByUser(userParam.parse(req.params).userId) }));
+  app.get('/users/:userId/cards', async (req) => ({ items: await s.cards.listByUser(userParam.parse(req.params).userId) }));
   app.get('/cards/:id', async (req) => s.cards.get(idParam.parse(req.params).id));
   app.post('/cards/:id/freeze', async (req) => s.cards.freeze(idParam.parse(req.params).id));
   app.post('/cards/:id/unfreeze', async (req) => s.cards.unfreeze(idParam.parse(req.params).id));
@@ -129,16 +129,16 @@ export function registerApiRoutes(app: FastifyInstance, s: Services): void {
   // Transactions
   app.get('/cards/:id/transactions', async (req) => {
     const { id } = idParam.parse(req.params);
-    s.cards.get(id);
-    return { items: s.transactions.listByCard(id) };
+    await s.cards.get(id);
+    return { items: await s.transactions.listByCard(id) };
   });
   app.post('/cards/:id/sync-transactions', async (req) => {
     const { id } = idParam.parse(req.params);
     const { from } = z.object({ from: z.iso.datetime({ offset: true }).optional() }).parse(req.body ?? {});
     return s.transactions.syncCard(id, from);
   });
-  app.get('/users/:userId/transactions', async (req) => ({ items: s.transactions.listByUser(userParam.parse(req.params).userId) }));
-  app.get('/transactions/review', async () => ({ items: s.transactions.listNeedingReview() }));
+  app.get('/users/:userId/transactions', async (req) => ({ items: await s.transactions.listByUser(userParam.parse(req.params).userId) }));
+  app.get('/transactions/review', async () => ({ items: await s.transactions.listNeedingReview() }));
   app.get('/transactions/:id', async (req) => s.transactions.get(idParam.parse(req.params).id));
 
   app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(idParam.parse(req.params).id));
@@ -172,7 +172,7 @@ export function registerRemoteAuthRoutes(app: FastifyInstance, s: Services): voi
 
     let decision;
     try {
-      decision = s.transactions.authorize(provider, parsed);
+      decision = await s.transactions.authorize(provider, parsed);
     } catch (err) {
       // Fail closed explicitly rather than relying on the upstream default action.
       req.log.error({ err, requestId: parsed.requestId }, 'remote auth processing failed; declining');

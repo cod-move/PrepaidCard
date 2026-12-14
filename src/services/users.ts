@@ -53,51 +53,51 @@ export class UserService {
     this.db = db;
   }
 
-  create(email: string): User {
+  async create(email: string): Promise<User> {
     const normalized = email.trim().toLowerCase();
-    if (this.db.prepare('SELECT 1 FROM users WHERE email = ?').get(normalized)) {
+    if (await this.db.prepare('SELECT 1 FROM users WHERE email = ?').get(normalized)) {
       throw conflict('email_taken', 'A user with this email already exists');
     }
     const id = randomUUID();
-    this.db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)').run(id, normalized, nowIso());
+    await this.db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)').run(id, normalized, nowIso());
     return this.get(id);
   }
 
-  get(id: string): User {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
+  async get(id: string): Promise<User> {
+    const row = await this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
     if (!row) throw notFound('User');
     return toUser(row);
   }
 
-  findByEmail(email: string): User | undefined {
-    const row = this.db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase()) as UserRow | undefined;
+  async findByEmail(email: string): Promise<User | undefined> {
+    const row = await this.db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase()) as UserRow | undefined;
     return row ? toUser(row) : undefined;
   }
 
-  search(q: string | undefined, limit: number, offset: number): { items: User[]; total: number } {
-    const where = q ? 'WHERE email LIKE ?' : '';
+  async search(q: string | undefined, limit: number, offset: number): Promise<{ items: User[]; total: number }> {
+    const where = q ? 'WHERE email ILIKE ?' : '';
     const args = q ? [`%${q.trim().toLowerCase()}%`] : [];
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM users ${where}`).get(...args) as { n: number }).n);
-    const rows = this.db.prepare(`SELECT * FROM users ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as unknown as UserRow[];
+    const total = Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM users ${where}`).get(...args) as { n: number }).n);
+    const rows = await this.db.prepare(`SELECT * FROM users ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as unknown as UserRow[];
     return { items: rows.map(toUser), total };
   }
 
-  setDisabled(id: string, disabled: boolean): User {
-    this.get(id);
-    this.db.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').run(disabled ? nowIso() : null, id);
-    if (disabled) this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+  async setDisabled(id: string, disabled: boolean): Promise<User> {
+    await this.get(id);
+    await this.db.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').run(disabled ? nowIso() : null, id);
+    if (disabled) await this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     return this.get(id);
   }
 
   /** undefined leaves a limit as is; null falls back to the platform default. */
-  setMaxCards(id: string, limits: { regular?: number | null; singleUse?: number | null }): User {
-    this.get(id);
-    if (limits.regular !== undefined) this.db.prepare('UPDATE users SET max_cards = ? WHERE id = ?').run(limits.regular, id);
-    if (limits.singleUse !== undefined) this.db.prepare('UPDATE users SET max_single_use_cards = ? WHERE id = ?').run(limits.singleUse, id);
+  async setMaxCards(id: string, limits: { regular?: number | null; singleUse?: number | null }): Promise<User> {
+    await this.get(id);
+    if (limits.regular !== undefined) await this.db.prepare('UPDATE users SET max_cards = ? WHERE id = ?').run(limits.regular, id);
+    if (limits.singleUse !== undefined) await this.db.prepare('UPDATE users SET max_single_use_cards = ? WHERE id = ?').run(limits.singleUse, id);
     return this.get(id);
   }
 
-  setRole(id: string, role: UserRole): void {
-    this.db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, id);
+  async setRole(id: string, role: UserRole): Promise<void> {
+    await this.db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, id);
   }
 }

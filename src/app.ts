@@ -1,6 +1,6 @@
 // Composition root: build providers, services and the HTTP server from config.
 
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from './config.ts';
 import { openDatabase, type Db } from './db/database.ts';
@@ -79,19 +79,21 @@ export function buildProviders(config: Config): CardIssuingProvider[] {
   const list: CardIssuingProvider[] = [];
   if (config.airwallex) list.push(new AirwallexAdapter(config.airwallex));
   if (config.enableMock) {
-    // Keep the mock issuer's state next to the DB so local demo cards survive restarts.
-    const persistPath = config.databasePath === ':memory:' ? undefined : join(dirname(config.databasePath), 'mock-issuer.json');
+    // Keep the mock issuer's state in the data folder so local demo cards survive restarts.
+    const persistPath = join(config.dataDir, 'mock-issuer.json');
     list.push(new MockAdapter({ persistPath, secureFrame: config.enableDevTools }));
   }
   // Register new channels here, e.g.: if (config.otherIssuer) list.push(new OtherIssuerAdapter(config.otherIssuer));
   return list;
 }
 
-export function buildServices(db: Db, providers: ProviderRegistry, logger?: FastifyBaseLogger, options: Partial<ServiceOptions> = {}): Services {
+export async function buildServices(db: Db, providers: ProviderRegistry, logger?: FastifyBaseLogger, options: Partial<ServiceOptions> = {}): Promise<Services> {
   const o = { ...DEFAULT_SERVICE_OPTIONS, ...options };
   const box = new SecretBox(o.appSecret);
   const settings = new SettingsService(db, box);
+  await settings.init();
   const channels = new ChannelService(db, box, providers, settings, { devTools: o.enableDevTools, dataDir: o.dataDir, publicBaseUrl: o.publicBaseUrl });
+  await channels.init();
   const fees = new FeeService(db);
   const users = new UserService(db);
   const wallet = new WalletService(db, fees);
@@ -105,8 +107,8 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
     fees,
     coupons,
     referrals,
-    maxCards: (userId, kind) => {
-      const u = users.get(userId);
+    maxCards: async (userId, kind) => {
+      const u = await users.get(userId);
       const c = settings.get('cards');
       return kind === 'singleUse' ? (u.maxSingleUseCards ?? c.defaultMaxSingleUseCards) : (u.maxCards ?? c.defaultMaxCards);
     },
@@ -137,18 +139,15 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
   return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits, coupons, referrals };
 }
 
-export function buildApp(config: Config, providers = buildProviders(config)) {
-  const db = openDatabase(config.databasePath);
+export async function buildApp(config: Config, providers = buildProviders(config)) {
+  const db = await openDatabase(config.databaseUrl);
   const registry = new ProviderRegistry(providers, config.defaultProvider);
   let services!: Services;
-  const server = buildServer({
+  const server = await buildServer({
     apiKey: config.platformApiKey,
     logger: true,
     webApp: { cookieSecure: config.cookieSecure, devTools: config.enableDevTools },
-    services: (log) => (services = buildServices(db, registry, log, {
-      ...config,
-      dataDir: config.databasePath === ':memory:' ? undefined : dirname(config.databasePath),
-    })),
+    services: async (log) => (services = await buildServices(db, registry, log, { ...config, dataDir: config.dataDir })),
   });
   server.addHook('onClose', async () => db.close());
   return { server, services };

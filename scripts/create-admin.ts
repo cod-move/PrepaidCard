@@ -1,7 +1,8 @@
 // Creates (or promotes) the admin account. Usage: npm run admin:create
-// Reads ADMIN_EMAIL / ADMIN_PASSWORD / DATABASE_PATH from .env. Safe to run against a live server's DB.
+// Reads ADMIN_EMAIL / ADMIN_PASSWORD / DATABASE_URL (or DATA_DIR) from .env. Safe to run against a live
+// PostgreSQL server; the embedded development database can only be opened while the app is stopped.
 
-import { nowIso, openDatabase } from '../src/db/database.ts';
+import { databaseUrlFromEnv, nowIso, openDatabase } from '../src/db/database.ts';
 import { hashPassword, validatePassword } from '../src/services/auth.ts';
 import { UserService } from '../src/services/users.ts';
 
@@ -13,10 +14,10 @@ if (!email || !password) {
 }
 validatePassword(password);
 
-const db = openDatabase(process.env.DATABASE_PATH ?? './data/app.db');
+const db = await openDatabase(databaseUrlFromEnv());
 const users = new UserService(db);
-const user = users.findByEmail(email) ?? users.create(email);
-db.prepare('UPDATE users SET password_hash = ?, role = ?, email_verified_at = COALESCE(email_verified_at, ?), disabled_at = NULL WHERE id = ?')
+const user = await users.findByEmail(email) ?? await users.create(email);
+await db.prepare('UPDATE users SET password_hash = ?, role = ?, email_verified_at = COALESCE(email_verified_at, ?), disabled_at = NULL WHERE id = ?')
   .run(await hashPassword(password), 'admin', nowIso(), user.id);
-db.close();
+await db.close();
 console.log(`Admin ready: ${email}  →  http://localhost:${process.env.PORT ?? 3000}/admin/`);

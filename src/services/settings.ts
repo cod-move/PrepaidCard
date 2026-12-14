@@ -131,6 +131,13 @@ export class SettingsService {
     this.box = box;
   }
 
+  /** Loads every settings row into memory; reads after this are synchronous. Call once at startup. */
+  async init(): Promise<void> {
+    const rows = await this.db.prepare('SELECT key, value_json, updated_at FROM settings').all<{ key: string; value_json: string; updated_at: string }>();
+    this.cache.clear();
+    for (const r of rows) if (r.key in SCHEMAS) this.cache.set(r.key as Key, this.parse(r.key as Key, r));
+  }
+
   /** Stored value (secrets still sealed), defaults applied. */
   get<K extends Key>(key: K): ValueOf<K> {
     return this.load(key).value as ValueOf<K>;
@@ -150,7 +157,7 @@ export class SettingsService {
    * Replace a settings object. Secret fields: `undefined` keeps the stored value, '' clears it,
    * anything else is sealed and stored.
    */
-  set<K extends Key>(key: K, input: Record<string, unknown>, updatedBy: string | null): ValueOf<K> {
+  async set<K extends Key>(key: K, input: Record<string, unknown>, updatedBy: string | null): Promise<ValueOf<K>> {
     const current = this.get(key) as Record<string, unknown>;
     const next: Record<string, unknown> = { ...input };
     for (const f of SECRET_FIELDS[key]) {
@@ -160,13 +167,14 @@ export class SettingsService {
       else next[f] = this.box.seal(String(v));
     }
     const value = SCHEMAS[key].parse(next);
-    this.db
+    const now = nowIso();
+    await this.db
       .prepare(
         `INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
       )
-      .run(key, JSON.stringify(value), nowIso(), updatedBy);
-    this.cache.delete(key);
+      .run(key, JSON.stringify(value), now, updatedBy);
+    this.cache.set(key, { value, updatedAt: now });
     return value as ValueOf<K>;
   }
 
@@ -183,17 +191,18 @@ export class SettingsService {
   private load(key: Key): { value: unknown; updatedAt: string | null } {
     const hit = this.cache.get(key);
     if (hit) return hit;
-    const row = this.db.prepare('SELECT value_json, updated_at FROM settings WHERE key = ?').get(key) as
-      | { value_json: string; updated_at: string }
-      | undefined;
+    const entry = this.parse(key, undefined);
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  private parse(key: Key, row: { value_json: string; updated_at: string } | undefined): { value: unknown; updatedAt: string | null } {
     let value: unknown;
     try {
       value = SCHEMAS[key].parse(row ? JSON.parse(row.value_json) : {});
     } catch {
       value = SCHEMAS[key].parse({});
     }
-    const entry = { value, updatedAt: row?.updated_at ?? null };
-    this.cache.set(key, entry);
-    return entry;
+    return { value, updatedAt: row?.updated_at ?? null };
   }
 }

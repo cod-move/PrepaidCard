@@ -143,7 +143,7 @@ export class EpayGateway implements PaymentGateway {
     return { providerTradeId: String(json.trade_no ?? ''), payUrl: link, payAddress: qr, ...common };
   }
 
-  parseNotification(rawBody: string, orderOf: (orderId: string) => NotifiedOrder | undefined): GatewayNotification {
+  async parseNotification(rawBody: string, orderOf: (orderId: string) => Promise<NotifiedOrder | undefined>): Promise<GatewayNotification> {
     const c = this.config();
     if (!c.merchantKey) throw new WebhookVerificationError('EPay key not configured');
     const p = Object.fromEntries(new URLSearchParams(rawBody.replace(/^\?/, ''))) as Record<string, string | undefined>;
@@ -153,7 +153,7 @@ export class EpayGateway implements PaymentGateway {
     if (p.pid !== c.pid) throw new WebhookVerificationError('EPay pid does not match');
 
     const orderId = String(p.out_trade_no ?? '');
-    const order = orderOf(orderId);
+    const order = await orderOf(orderId);
     // The CNY amount was fixed on the order: anything else is a mismatch (reported as -1 so it is never credited).
     const sameMoney = order?.payAmount != null && p.money !== undefined && Math.round(Number(p.money) * 100) === Math.round(Number(order.payAmount) * 100);
     return {

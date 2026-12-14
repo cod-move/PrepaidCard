@@ -110,7 +110,7 @@ export class BepusdtGateway implements PaymentGateway {
     };
   }
 
-  parseNotification(rawBody: string, orderOf: (orderId: string) => NotifiedOrder | undefined): GatewayNotification {
+  async parseNotification(rawBody: string, orderOf: (orderId: string) => Promise<NotifiedOrder | undefined>): Promise<GatewayNotification> {
     const c = this.config();
     if (!c.apiToken) throw new WebhookVerificationError('BEpusdt token not configured');
     let body: Record<string, unknown>;
@@ -126,7 +126,7 @@ export class BepusdtGateway implements PaymentGateway {
 
     const orderId = String(body.order_id ?? '');
     const status = Number(body.status);
-    const cur = orderOf(orderId)?.currency;
+    const cur = (await orderOf(orderId))?.currency;
     const paid = typeof body.amount === 'number' || typeof body.amount === 'string' ? Number(body.amount) : NaN;
     return {
       orderId,

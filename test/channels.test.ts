@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices, type Services } from '../src/app.ts';
-import { openDatabase, type Db } from '../src/db/database.ts';
+import type { Db } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
@@ -16,13 +17,13 @@ let app: FastifyInstance;
 let services: Services;
 let db: Db;
 
-function boot(fresh = true) {
-  if (fresh) db = openDatabase(':memory:');
-  app = buildServer({
+async function boot(fresh = true) {
+  if (fresh) db = await testDb();
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
+    services: async () => (services = await buildServices(db, new ProviderRegistry([new MockAdapter()], 'mock'), undefined, { enableDevTools: true })),
   });
 }
 beforeEach(() => boot());
@@ -43,22 +44,22 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 
-const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+const lastMail = async (to: string) => (await services.mailer.list({ to, limit: 1 }))[0]!;
 
 async function user(): Promise<{ c: Client; email: string; id: string }> {
   const c = client();
   const email = `${randomUUID()}@example.com`;
   const res = await c('POST', '/auth/register', { email, password: 'passw0rd!' });
-  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1];
+  const token = /token=([A-Za-z0-9_-]+)/.exec((await lastMail(email)).bodyText!)![1];
   await c('POST', '/auth/verify-email', { token });
   return { c, email, id: res.json().user.id };
 }
 
 async function admin(): Promise<Client> {
   const a = await user();
-  services.users.setRole(a.id, 'admin');
+  await services.users.setRole(a.id, 'admin');
   await a.c('POST', '/step-up/start');
-  const code = /([0-9]{6})/.exec(lastMail(a.email).bodyText!)![1];
+  const code = /([0-9]{6})/.exec((await lastMail(a.email)).bodyText!)![1];
   await a.c('POST', '/step-up/verify', { code });
   return a.c;
 }
@@ -112,7 +113,7 @@ describe('channel management', () => {
     assert.equal(ch.config.hasRemoteAuthSecret, false);
     assert.equal(ch.capabilities.secureIframe, true);
     assert.ok(!JSON.stringify(ch).includes('SECRET'));
-    const row = db.prepare(`SELECT config_sealed FROM channels WHERE name = 'awx-hk'`).get() as { config_sealed: string };
+    const row = await db.prepare(`SELECT config_sealed FROM channels WHERE name = 'awx-hk'`).get() as { config_sealed: string };
     assert.ok(!row.config_sealed.includes('SECRET'));
 
     // Update without secrets keeps them; adding the remote-auth secret enables WALLET cards.
@@ -127,7 +128,7 @@ describe('channel management', () => {
     await ok(a('POST', '/admin/channels', { name: 'mock-b', type: 'mock', displayName: 'B' }), 201);
     await ok(a('POST', '/admin/channels/mock-b/default'));
     await ok(a('POST', '/admin/channels/mock/disable', { reason: '维护中' }));
-    boot(false);
+    await boot(false);
     await app.ready();
     assert.equal(services.providers.defaultNameOf(), 'mock-b');
     assert.equal(services.providers.issuable('mock'), false);
@@ -148,10 +149,10 @@ describe('card products bound to a channel', () => {
     const u = await user();
     await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const cb = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, productId: pb.id }), 201);
-    assert.equal(services.cards.get(cb.id).provider, 'mock-b');
+    assert.equal((await services.cards.get(cb.id)).provider, 'mock-b');
     const ca = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000 }), 201);
-    assert.deepEqual([ca.productId, services.cards.get(ca.id).provider], [pa.id, 'mock'], 'default = first product on an issuable channel');
-    const holders = services.cardholders.listByUser(u.id).map((h) => h.provider).sort();
+    assert.deepEqual([ca.productId, (await services.cards.get(ca.id)).provider], [pa.id, 'mock'], 'default = first product on an issuable channel');
+    const holders = (await services.cardholders.listByUser(u.id)).map((h) => h.provider).sort();
     assert.deepEqual(holders, ['mock', 'mock-b'], 'one cardholder per channel');
 
     await ok(a('POST', '/admin/channels/mock-b/disable', { reason: '暂停' }));
@@ -248,10 +249,10 @@ describe('single-use cards and card amount ranges', () => {
     assert.equal(card.controls.singleUse, true);
 
     // The switch survives a restart.
-    boot(false);
+    await boot(false);
     assert.equal(services.providers.singleUse('mock'), true);
     await ok(a('POST', '/admin/channels/mock', { singleUse: false }));
-    boot(false);
+    await boot(false);
     assert.equal(services.providers.singleUse('mock'), false);
   });
 
@@ -286,26 +287,26 @@ describe('single-use cards and card amount ranges', () => {
 });
 
 describe('admin card limits', () => {
-  const bal = (id: string) => services.wallet.balances(id).find((b) => b.currency === 'USD')!;
+  const bal = async (id: string) => (await services.wallet.balances(id)).find((b) => b.currency === 'USD')!;
   const upstreamLimits = (providerCardId: string) => (services.providers.get('mock') as MockAdapter).cards.get(providerCardId)!.input.controls.limits;
 
   it('raises and lowers a prefunded card, moving money between wallet and card, not below what was spent', async () => {
     const u = await user();
     await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
     const card = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 5_000 }), 201);
-    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [5_000, 5_000]);
+    assert.deepEqual([(await bal(u.id)).available, (await bal(u.id)).reserved], [5_000, 5_000]);
 
     // Users cannot, and admins need a fresh second factor.
     assert.equal((await u.c('POST', `/admin/cards/${card.id}/limits`, { amount: 8_000, reason: 'test' })).statusCode, 403);
     const a = await admin();
     const raised = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 8_000, perTransactionLimit: 2_000, reason: '客户提额' }));
     assert.equal(raised.allocatedAmount, 8_000);
-    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [2_000, 8_000]);
+    assert.deepEqual([(await bal(u.id)).available, (await bal(u.id)).reserved], [2_000, 8_000]);
     assert.deepEqual(upstreamLimits(card.providerCardId), [{ interval: 'ALL_TIME', amount: 8_000 }, { interval: 'PER_TRANSACTION', amount: 2_000 }]);
 
     // Ignores product ranges but not the wallet.
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: 50_000, reason: 'too much' })).statusCode, 402, 'wallet short');
-    assert.equal(services.cards.get(card.id).allocatedAmount, 8_000, 'nothing changed');
+    assert.equal((await services.cards.get(card.id)).allocatedAmount, 8_000, 'nothing changed');
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { perTransactionLimit: 9_000, reason: 'x1' })).json().error.code, 'invalid_limit');
 
     (services.providers.get('mock') as MockAdapter).spent.set(card.providerCardId, 3_000);
@@ -314,16 +315,16 @@ describe('admin card limits', () => {
     const lowered = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 4_000, perTransactionLimit: null, reason: '降额' }));
     assert.equal(lowered.allocatedAmount, 4_000);
     assert.deepEqual(lowered.controls.limits, [{ interval: 'ALL_TIME', amount: 4_000 }]);
-    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [6_000, 4_000]);
+    assert.deepEqual([(await bal(u.id)).available, (await bal(u.id)).reserved], [6_000, 4_000]);
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: null, reason: 'x2' })).json().error.code, 'invalid_amount');
 
-    const audit = db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.limits' ORDER BY created_at`).all() as Array<{ detail_json: string }>;
+    const audit = await db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.limits' ORDER BY created_at`).all() as Array<{ detail_json: string }>;
     assert.equal(audit.length, 2);
     assert.equal(JSON.parse(audit[1]!.detail_json).after.allocated, 4_000);
 
     // Closing settles against the lowered amount: 3000 spent, 1000 back.
     await ok(u.c('POST', `/cards/${card.id}/close`));
-    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [7_000, 0]);
+    assert.deepEqual([(await bal(u.id)).available, (await bal(u.id)).reserved], [7_000, 0]);
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: 5_000, reason: 'closed' })).json().error.code, 'card_terminal');
   });
 
@@ -335,7 +336,7 @@ describe('admin card limits', () => {
     const capped = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 30_000, perTransactionLimit: 5_000, reason: '提额' }));
     assert.deepEqual(capped.controls.limits, [{ interval: 'ALL_TIME', amount: 30_000 }, { interval: 'PER_TRANSACTION', amount: 5_000 }]);
     assert.equal(capped.allocatedAmount, 0);
-    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [10_000, 0]);
+    assert.deepEqual([(await bal(u.id)).available, (await bal(u.id)).reserved], [10_000, 0]);
     const uncapped = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: null, reason: '去掉上限' }));
     assert.deepEqual(uncapped.controls.limits, [{ interval: 'PER_TRANSACTION', amount: 5_000 }]);
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { perTransactionLimit: null, reason: 'x3' })).json().error.code, 'invalid_limit');
@@ -354,7 +355,7 @@ describe('deleting cards that failed to issue', () => {
     const live = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000 }), 201);
     const failed = (await ok(u.c('GET', '/cards'))).items.find((c: any) => c.status === 'FAILED');
     assert.ok(failed, 'user sees the failed card before deletion');
-    assert.equal(services.wallet.balances(u.id)[0]!.available, 9_000, 'failed card returned its reserve');
+    assert.equal((await services.wallet.balances(u.id))[0]!.available, 9_000, 'failed card returned its reserve');
 
     const a = await admin();
     assert.equal((await u.c('POST', `/admin/cards/${failed.id}/delete`)).statusCode, 403);
@@ -366,9 +367,9 @@ describe('deleting cards that failed to issue', () => {
     assert.deepEqual((await ok(a('GET', '/admin/cards'))).items.map((c: any) => c.id), [live.id]);
     assert.equal((await ok(a('GET', '/admin/overview'))).cards.FAILED, undefined);
     assert.equal((await a('POST', `/admin/cards/${failed.id}/delete`)).statusCode, 404, 'already gone');
-    const ledger = db.prepare('SELECT type FROM ledger_entries WHERE card_id = ? ORDER BY created_at').all(failed.id) as Array<{ type: string }>;
+    const ledger = await db.prepare('SELECT type FROM ledger_entries WHERE card_id = ? ORDER BY created_at').all(failed.id) as Array<{ type: string }>;
     assert.deepEqual(ledger.map((e) => e.type).sort(), ['CARD_RELEASE', 'CARD_RESERVE']);
-    const audit = db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.delete'`).all() as Array<{ detail_json: string }>;
+    const audit = await db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.delete'`).all() as Array<{ detail_json: string }>;
     assert.equal(audit.length, 1);
     assert.match(JSON.parse(audit[0]!.detail_json).failureReason, /consumer card/);
   });
@@ -377,12 +378,12 @@ describe('deleting cards that failed to issue', () => {
 describe('second password (二次密码) for step-up', () => {
   it('is set after a step-up, offered first, and the email code stays available', async () => {
     const u = await user();
-    const mails = () => services.mailer.list({ to: u.email, limit: 100 }).filter((m) => m.purpose === 'step_up').length;
+    const mails = async () => (await services.mailer.list({ to: u.email, limit: 100 })).filter((m) => m.purpose === 'step_up').length;
     const start = await ok(u.c('POST', '/step-up/start'));
     assert.deepEqual([start.method, start.methods], ['email', ['email']]);
 
     assert.equal((await u.c('POST', '/2fa/security-password', { password: 'my-pin-2468' })).json().error.code, 'step_up_required');
-    const code = /([0-9]{6})/.exec(lastMail(u.email).bodyText!)![1];
+    const code = /([0-9]{6})/.exec((await lastMail(u.email)).bodyText!)![1];
     await ok(u.c('POST', '/step-up/verify', { code }));
     assert.equal((await u.c('POST', '/2fa/security-password', { password: '123456' })).json().error.code, 'weak_security_password');
     assert.equal((await u.c('POST', '/2fa/security-password', { password: 'passw0rd!' })).json().error.code, 'same_as_login_password');
@@ -391,10 +392,10 @@ describe('second password (二次密码) for step-up', () => {
     // A new session: the second password comes first and no email is sent.
     const c = client();
     await ok(c('POST', '/auth/login', { email: u.email, password: 'passw0rd!' }));
-    const before = mails();
+    const before = await mails();
     const s2 = await ok(c('POST', '/step-up/start'));
     assert.deepEqual([s2.method, s2.methods], ['security_password', ['security_password', 'email']]);
-    assert.equal(mails(), before, 'no email for the second password');
+    assert.equal(await mails(), before, 'no email for the second password');
     assert.equal((await c('POST', '/step-up/verify', { securityPassword: 'wrong-pin-1357' })).json().error.code, 'invalid_security_password');
     assert.equal((await c('POST', '/step-up/verify', { password: 'passw0rd!' })).json().error.code, 'password_step_up_unavailable');
     await ok(c('POST', '/step-up/verify', { securityPassword: 'my-pin-2468' }));
@@ -404,7 +405,7 @@ describe('second password (二次密码) for step-up', () => {
     const c3 = client();
     await ok(c3('POST', '/auth/login', { email: u.email, password: 'passw0rd!' }));
     assert.equal((await ok(c3('POST', '/step-up/start', { method: 'email' }))).method, 'email');
-    const code3 = /([0-9]{6})/.exec(lastMail(u.email).bodyText!)![1];
+    const code3 = /([0-9]{6})/.exec((await lastMail(u.email)).bodyText!)![1];
     await ok(c3('POST', '/step-up/verify', { code: code3, method: 'email' }));
     assert.equal((await ok(c3('POST', '/2fa/security-password/remove'))).user.securityPasswordEnabled, false);
     assert.deepEqual((await ok(c3('POST', '/step-up/start'))).methods, ['email']);

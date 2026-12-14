@@ -5,16 +5,16 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
 
 let app: FastifyInstance;
 
-beforeEach(() => {
-  const db = openDatabase(':memory:');
-  app = buildServer({
+beforeEach(async () => {
+  const db = await testDb();
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },

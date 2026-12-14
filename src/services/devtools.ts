@@ -35,12 +35,12 @@ export class DevToolsService {
     this.wallet = wallet;
   }
 
-  deposit(userId: string, currency: string, amount: number): DepositResult {
+  deposit(userId: string, currency: string, amount: number): Promise<DepositResult> {
     return this.wallet.deposit(userId, currency, amount, `dev-deposit-${randomUUID()}`);
   }
 
   async simulate(userId: string, cardId: string, s: SimulateRequest): Promise<{ decision: AuthorizationDecision; transaction?: CardTransaction }> {
-    const card = this.cards.get(cardId);
+    const card = await this.cards.get(cardId);
     if (card.userId !== userId) throw notFound('Card');
     const provider = this.providers.get(card.provider);
     if (!(provider instanceof MockAdapter) || !card.providerCardId) {
@@ -55,14 +55,14 @@ export class DevToolsService {
       result: 'APPROVED', category: 'PURCHASE', amount: s.amount, currency: card.currency,
       transactionAmount: s.amount, transactionCurrency: mcur, merchant, occurredAt: new Date().toISOString(), ...extra,
     });
-    const apply = (e: TransactionEvent) => {
+    const apply = async (e: TransactionEvent) => {
       provider.transactionEvents.push(e);
       provider.save();
-      return this.transactions.applyEvent(provider.name, e).transaction;
+      return (await this.transactions.applyEvent(provider.name, e)).transaction;
     };
 
     if (s.outcome === 'refund') {
-      const tx = apply(ev('CLEARING', 'CLEARING', { category: 'MERCHANT_CREDIT' }));
+      const tx = await apply(ev('CLEARING', 'CLEARING', { category: 'MERCHANT_CREDIT' }));
       if (card.fundingMode === 'PREFUNDED') provider.recordSpend(pcid, -s.amount);
       return { decision: { approved: true, reason: 'refund' }, transaction: tx };
     }
@@ -79,23 +79,23 @@ export class DevToolsService {
       amounts: [{ currency: card.currency, amount: s.amount }], transactionAmount: s.amount, transactionCurrency: mcur,
       merchant, occurredAt: new Date().toISOString(), raw: { simulated: true },
     };
-    const decision = this.transactions.authorize(provider.name, req);
+    const decision = await this.transactions.authorize(provider.name, req);
     if (!decision.approved) {
-      apply(ev('AUTHORIZATION', 'AUTHORIZATION', { providerEventId: requestId, result: 'DECLINED', failureReason: decision.reason }));
-      return { decision, transaction: this.findTx(cardId, txId) };
+      await apply(ev('AUTHORIZATION', 'AUTHORIZATION', { providerEventId: requestId, result: 'DECLINED', failureReason: decision.reason }));
+      return { decision, transaction: await this.findTx(cardId, txId) };
     }
 
-    let tx = apply(ev('AUTHORIZATION', 'AUTHORIZATION', { providerEventId: requestId }));
+    let tx = await apply(ev('AUTHORIZATION', 'AUTHORIZATION', { providerEventId: requestId }));
     if (s.outcome === 'clear') {
-      tx = apply(ev('CLEARING', 'CLEARING'));
+      tx = await apply(ev('CLEARING', 'CLEARING'));
       if (card.fundingMode === 'PREFUNDED') provider.recordSpend(pcid, s.amount);
     } else if (s.outcome === 'reverse') {
-      tx = apply(ev('REVERSAL', 'REVERSAL_AUTH'));
+      tx = await apply(ev('REVERSAL', 'REVERSAL_AUTH'));
     }
     return { decision, transaction: tx };
   }
 
-  private findTx(cardId: string, providerTxId: string): CardTransaction | undefined {
-    return this.transactions.listByCard(cardId, 50).find((t) => t.providerTransactionId === providerTxId);
+  private async findTx(cardId: string, providerTxId: string): Promise<CardTransaction | undefined> {
+    return (await this.transactions.listByCard(cardId, 50)).find((t) => t.providerTransactionId === providerTxId);
   }
 }

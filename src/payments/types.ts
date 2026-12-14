@@ -79,7 +79,7 @@ export interface PaymentGateway {
    * `orderOf` looks up the order so the gateway can check / convert the paid amount.
    * GET callbacks pass their query string as rawBody.
    */
-  parseNotification(rawBody: string, orderOf: (orderId: string) => NotifiedOrder | undefined): GatewayNotification;
+  parseNotification(rawBody: string, orderOf: (orderId: string) => Promise<NotifiedOrder | undefined>): Promise<GatewayNotification>;
   /** Body to answer a successfully handled callback with. */
   readonly ackBody: string;
 }

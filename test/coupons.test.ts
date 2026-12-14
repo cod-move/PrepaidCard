@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices, type Services } from '../src/app.ts';
-import { openDatabase, type Db } from '../src/db/database.ts';
+import type { Db } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
@@ -17,14 +18,14 @@ let services: Services;
 let db: Db;
 let mock: MockAdapter;
 
-beforeEach(() => {
-  db = openDatabase(':memory:');
+beforeEach(async () => {
+  db = await testDb();
   mock = new MockAdapter();
-  app = buildServer({
+  app = await buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
     webApp: { cookieSecure: false, devTools: true },
-    services: () => (services = buildServices(db, new ProviderRegistry([mock], 'mock'), undefined, { enableDevTools: true })),
+    services: async () => (services = await buildServices(db, new ProviderRegistry([mock], 'mock'), undefined, { enableDevTools: true })),
   });
 });
 
@@ -44,22 +45,22 @@ function client() {
 }
 type Client = ReturnType<typeof client>;
 
-const lastMail = (to: string) => services.mailer.list({ to, limit: 1 })[0]!;
+const lastMail = async (to: string) => (await services.mailer.list({ to, limit: 1 }))[0]!;
 
 async function user(): Promise<{ c: Client; email: string; id: string }> {
   const c = client();
   const email = `${randomUUID()}@example.com`;
   const res = await c('POST', '/auth/register', { email, password: 'passw0rd!' });
-  const token = /token=([A-Za-z0-9_-]+)/.exec(lastMail(email).bodyText!)![1];
+  const token = /token=([A-Za-z0-9_-]+)/.exec((await lastMail(email)).bodyText!)![1];
   await c('POST', '/auth/verify-email', { token });
   return { c, email, id: res.json().user.id };
 }
 
 async function admin(): Promise<Client> {
   const a = await user();
-  services.users.setRole(a.id, 'admin');
+  await services.users.setRole(a.id, 'admin');
   await a.c('POST', '/step-up/start');
-  const code = /([0-9]{6})/.exec(lastMail(a.email).bodyText!)![1];
+  const code = /([0-9]{6})/.exec((await lastMail(a.email)).bodyText!)![1];
   await a.c('POST', '/step-up/verify', { code });
   return a.c;
 }
@@ -69,12 +70,12 @@ const ok = async (p: Promise<{ statusCode: number; body: string; json: () => any
   assert.equal(res.statusCode, status, res.body);
   return res.json();
 };
-const available = (id: string) => services.wallet.balance(id, 'USD').available;
-const earned = (id: string) => services.referrals.info(id).earned.find((e) => e.currency === 'USD')?.amount ?? 0;
+const available = async (id: string) => (await services.wallet.balance(id, 'USD')).available;
+const earned = async (id: string) => (await services.referrals.info(id)).earned.find((e) => e.currency === 'USD')?.amount ?? 0;
 
 describe('card-issue coupons', () => {
   it('admins create coupons; users preview and use them within their limits', async () => {
-    services.fees.upsertRule({ kind: 'ISSUE', currency: 'USD', fixedAmount: 500 });
+    await services.fees.upsertRule({ kind: 'ISSUE', currency: 'USD', fixedAmount: 500 });
     const a = await admin();
     assert.equal((await a('POST', '/admin/coupons', { code: 'x', name: 'bad', discountType: 'FREE' })).json().error.code, 'invalid_coupon_code');
     assert.equal((await a('POST', '/admin/coupons', { code: 'FIX', name: 'f', discountType: 'FIXED', amount: 200 })).json().error.code, 'invalid_coupon');
@@ -95,7 +96,7 @@ describe('card-issue coupons', () => {
     const card = await ok(issue(u.c, 'free-card'), 201);
     assert.equal(card.issueFee, 0);
     assert.equal(card.couponId, free.id);
-    assert.equal(available(u.id), 9_000, 'no issue fee charged');
+    assert.equal(await available(u.id), 9_000, 'no issue fee charged');
     assert.equal((await issue(u.c, 'FREE-CARD')).json().error.code, 'coupon_user_limit');
     assert.equal((await ok(issue(u.c, 'HALF'), 201)).issueFee, 250);
     assert.equal((await ok(issue(u.c, 'HALF'), 201)).issueFee, 250, 'no per-user limit');
@@ -107,7 +108,7 @@ describe('card-issue coupons', () => {
     mock.createCard = async () => { throw new ProviderError({ provider: 'mock', message: 'rejected', httpStatus: 400, retryable: false }); };
     assert.equal((await issue(v.c, 'FREE-CARD')).statusCode, 424);
     mock.createCard = orig;
-    assert.equal(services.coupons.get(free.id).used, 1);
+    assert.equal((await services.coupons.get(free.id)).used, 1);
     await ok(issue(v.c, 'FREE-CARD'), 201);
     const w = await user();
     await w.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
@@ -121,23 +122,23 @@ describe('card-issue coupons', () => {
   });
 
   it('respects currency, product and dates', async () => {
-    const p = services.fees.saveProduct({ name: 'P', provider: 'mock' });
-    const c1 = services.coupons.save({ code: 'EURONLY', name: 'e', discountType: 'FREE', currency: 'EUR' });
-    const c2 = services.coupons.save({ code: 'PONLY', name: 'p', discountType: 'FREE', productId: p.id });
-    const c3 = services.coupons.save({ code: 'LATER', name: 'l', discountType: 'FREE', startsAt: '2999-01-01T00:00:00.000Z' });
-    const c4 = services.coupons.save({ code: 'OLD', name: 'o', discountType: 'FREE', expiresAt: '2000-01-01T00:00:00.000Z' });
+    const p = await services.fees.saveProduct({ name: 'P', provider: 'mock' });
+    const c1 = await services.coupons.save({ code: 'EURONLY', name: 'e', discountType: 'FREE', currency: 'EUR' });
+    const c2 = await services.coupons.save({ code: 'PONLY', name: 'p', discountType: 'FREE', productId: p.id });
+    const c3 = await services.coupons.save({ code: 'LATER', name: 'l', discountType: 'FREE', startsAt: '2999-01-01T00:00:00.000Z' });
+    const c4 = await services.coupons.save({ code: 'OLD', name: 'o', discountType: 'FREE', expiresAt: '2000-01-01T00:00:00.000Z' });
     const u = await user();
-    const q = (code: string, productId: string | null = null) => {
-      try { services.coupons.quote(u.id, code, { currency: 'USD', productId, fee: 100 }); return 'ok'; } catch (e) { return (e as { code: string }).code; }
+    const q = async (code: string, productId: string | null = null) => {
+      try { await services.coupons.quote(u.id, code, { currency: 'USD', productId, fee: 100 }); return 'ok'; } catch (e) { return (e as { code: string }).code; }
     };
-    assert.deepEqual([q(c1.code), q(c2.code), q(c2.code, p.id), q(c3.code), q(c4.code)], ['coupon_currency', 'coupon_product', 'ok', 'coupon_not_started', 'coupon_expired']);
+    assert.deepEqual(await Promise.all([q(c1.code), q(c2.code), q(c2.code, p.id), q(c3.code), q(c4.code)]), ['coupon_currency', 'coupon_product', 'ok', 'coupon_not_started', 'coupon_expired']);
   });
 });
 
 describe('referrers and commission', () => {
   it('a coupon binds its referrer, who then earns on the referral\'s fees; refunds claw back', async () => {
-    services.fees.upsertRule({ kind: 'ISSUE', currency: 'USD', fixedAmount: 500 });
-    services.fees.upsertRule({ kind: 'DEPOSIT', currency: 'USD', rateBps: 100 });
+    await services.fees.upsertRule({ kind: 'ISSUE', currency: 'USD', fixedAmount: 500 });
+    await services.fees.upsertRule({ kind: 'DEPOSIT', currency: 'USD', rateBps: 100 });
     const a = await admin();
     const r = await user();
     await ok(a('POST', `/admin/users/${r.id}/referral`, { commissionBps: 2_000 }));
@@ -146,29 +147,29 @@ describe('referrers and commission', () => {
 
     const u = await user();
     await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 }); // fee 100, before binding: no commission
-    assert.equal(earned(r.id), 0);
+    assert.equal(await earned(r.id), 0);
     const first = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, couponCode: 'R20' }), 201);
     assert.equal(first.issueFee, 400);
-    assert.equal(services.referrals.info(u.id).referrer?.id, r.id, 'bound by the coupon');
-    assert.equal(earned(r.id), 80, '20% of the 400 issue fee paid');
-    assert.equal(available(r.id), 80, 'paid into the referrer wallet');
+    assert.equal((await services.referrals.info(u.id)).referrer?.id, r.id, 'bound by the coupon');
+    assert.equal(await earned(r.id), 80, '20% of the 400 issue fee paid');
+    assert.equal(await available(r.id), 80, 'paid into the referrer wallet');
 
     await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 }); // fee 100 → 20
-    assert.equal(earned(r.id), 100);
+    assert.equal(await earned(r.id), 100);
 
     // Issue fee refunded when the card fails: the commission on it is clawed back.
     mock.createCard = async () => { throw new ProviderError({ provider: 'mock', message: 'rejected', httpStatus: 400, retryable: false }); };
     assert.equal((await u.c('POST', '/cards', { currency: 'USD', amount: 1_000 })).statusCode, 424);
-    assert.equal(earned(r.id), 100, '+100 then -100');
+    assert.equal(await earned(r.id), 100, '+100 then -100');
     const kinds = (await ok(a('GET', `/admin/users/${r.id}`))).commissions.map((c: any) => [c.kind, c.amount]);
     assert.deepEqual(kinds, [['issue', -100], ['issue', 100], ['deposit', 20], ['issue', 80]]);
 
     // Another referrer's coupon does not take the user over.
     const r2 = await user();
-    services.coupons.save({ code: 'RTWO', name: 'r2', discountType: 'FREE', referrerId: r2.id });
+    await services.coupons.save({ code: 'RTWO', name: 'r2', discountType: 'FREE', referrerId: r2.id });
     mock.createCard = MockAdapter.prototype.createCard.bind(mock);
     await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000, couponCode: 'RTWO' }), 201);
-    assert.equal(services.referrals.info(u.id).referrer?.id, r.id);
+    assert.equal((await services.referrals.info(u.id)).referrer?.id, r.id);
 
     // The referrer's own view masks emails; the overview totals the commission paid.
     const mine = await ok(r.c('GET', '/referrals'));

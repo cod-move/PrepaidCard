@@ -1,11 +1,15 @@
 import { z } from 'zod';
+import { databaseUrlFromEnv } from './db/database.ts';
 
 const schema = z
   .object({
     PORT: z.coerce.number().int().positive().default(3000),
     HOST: z.string().default('0.0.0.0'),
     PLATFORM_API_KEY: z.string().min(8, 'PLATFORM_API_KEY must be at least 8 characters'),
-    DATABASE_PATH: z.string().default('./data/app.db'),
+    // postgres://user:pass@host:5432/db in production. Unset = embedded PostgreSQL (PGlite) under DATA_DIR/pg, for development.
+    DATABASE_URL: z.string().optional(),
+    // Local state: the embedded database (when DATABASE_URL is unset) and the mock issuer's demo cards.
+    DATA_DIR: z.string().default('./data'),
     DEFAULT_PROVIDER: z.string().default('mock'),
     // Web app session cookie: set true behind HTTPS.
     COOKIE_SECURE: z.enum(['true', 'false']).default('false'),
@@ -42,7 +46,8 @@ const schema = z
     port: env.PORT,
     host: env.HOST,
     platformApiKey: env.PLATFORM_API_KEY,
-    databasePath: env.DATABASE_PATH,
+    databaseUrl: databaseUrlFromEnv({ DATABASE_URL: env.DATABASE_URL, DATA_DIR: env.DATA_DIR }),
+    dataDir: env.DATA_DIR,
     defaultProvider: env.DEFAULT_PROVIDER,
     cookieSecure: env.COOKIE_SECURE === 'true',
     appSecret: env.APP_SECRET ?? `derived:${env.PLATFORM_API_KEY}`,

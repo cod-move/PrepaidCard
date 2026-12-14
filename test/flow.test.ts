@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { buildServices } from '../src/app.ts';
-import { openDatabase } from '../src/db/database.ts';
+import { testDb } from './db.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
@@ -35,11 +35,11 @@ async function setupUser(depositAmount = 10_000) {
 
 const balance = async (userId: string) => (await call('GET', `/v1/users/${userId}/balances`)).json().balances[0];
 
-beforeEach(() => {
+beforeEach(async () => {
   mock = new MockAdapter();
-  const db = openDatabase(':memory:');
+  const db = await testDb();
   const registry = new ProviderRegistry([mock], 'mock');
-  app = buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, registry) });
+  app = await buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, registry) });
 });
 
 describe('API auth', () => {
@@ -101,8 +101,8 @@ describe('card lifecycle', () => {
 
   it('blocks issuing until the cardholder is READY, then accepts the READY webhook', async () => {
     mock = new MockAdapter({ initialCardholderStatus: 'PENDING' });
-    const db = openDatabase(':memory:');
-    app = buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
+    const db = await testDb();
+    app = await buildServer({ apiKey: API_KEY, logger: false, services: () => buildServices(db, new ProviderRegistry([mock], 'mock')) });
     const { user, cardholder } = await setupUser();
     assert.equal(cardholder.status, 'PENDING');
 
@@ -161,5 +161,17 @@ describe('card lifecycle', () => {
     const res = await call('GET', `/v1/cards/${card.id}/sensitive`);
     assert.equal(res.headers['cache-control'], 'no-store');
     assert.match(res.json().pan, /^\d{16}$/);
+  });
+});
+
+describe('concurrent writes', () => {
+  it('never spends the same balance twice when requests race', async () => {
+    const { user, cardholder } = await setupUser(1_000);
+    // Ten 300 cards at once against a 1,000 wallet: exactly three fit.
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) => call('POST', `/v1/users/${user.id}/cards`, {
+      cardholderId: cardholder.id, idempotencyKey: `race-key-${i}`, currency: 'USD', amount: 300, createdBy: 'Test',
+    })));
+    assert.equal(results.filter((r) => r.statusCode === 201).length, 3, results.map((r) => `${r.statusCode} ${r.body.slice(0, 160)}`).join('\n'));
+    assert.deepEqual(await balance(user.id), { currency: 'USD', available: 100, reserved: 900, held: 0 });
   });
 });

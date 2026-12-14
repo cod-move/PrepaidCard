@@ -81,9 +81,9 @@ export class CardholderService {
   private readonly providers: ProviderRegistry;
   private readonly users: UserService;
   /** Platform KYC: the user's approved identity, or null. */
-  private readonly identityOf: (userId: string) => KycIdentity | null;
+  private readonly identityOf: (userId: string) => Promise<KycIdentity | null>;
 
-  constructor(db: Db, providers: ProviderRegistry, users: UserService, identityOf: (userId: string) => KycIdentity | null = () => null) {
+  constructor(db: Db, providers: ProviderRegistry, users: UserService, identityOf: (userId: string) => Promise<KycIdentity | null> = async () => null) {
     this.db = db;
     this.providers = providers;
     this.users = users;
@@ -91,10 +91,10 @@ export class CardholderService {
   }
 
   /** Local view only (no upstream call). */
-  issuerState(userId: string): IssuerVerification {
+  async issuerState(userId: string): Promise<IssuerVerification> {
     const provider = this.providers.defaultNameOf();
     if (this.policyOf(provider) === 'DELEGATE') return { status: 'NOT_REQUIRED', provider };
-    const ch = this.active(userId);
+    const ch = await this.active(userId);
     if (!ch) return { status: 'NOT_STARTED', provider };
     if (ch.status === 'DISABLED') return { status: 'DISABLED', provider };
     if (ch.syncError) return { status: 'FAILED', provider, error: ch.syncError };
@@ -107,13 +107,13 @@ export class CardholderService {
    * (cached for a minute unless fresh). Upstream failures fall back to the local view.
    */
   async issuerVerification(userId: string, opts: { fresh?: boolean } = {}): Promise<IssuerVerification> {
-    const local = this.issuerState(userId);
+    const local = await this.issuerState(userId);
     if (local.status !== 'REVIEW') return local;
     const hit = this.issuerCache.get(userId);
     if (!opts.fresh && hit && Date.now() - hit.at < ISSUER_CACHE_MS) return hit.value;
-    const ch = this.active(userId)!;
+    const ch = (await this.active(userId))!;
     await this.refresh(ch.id).catch(() => undefined);
-    let value = this.issuerState(userId);
+    let value = await this.issuerState(userId);
     const provider = this.providers.get(ch.provider);
     if (value.status === 'REVIEW' && provider.listCardholderRequests) {
       const requests = await provider.listCardholderRequests(ch.providerCardholderId).catch(() => [] as IssuerRequest[]);
@@ -130,10 +130,10 @@ export class CardholderService {
    */
   async startVerification(userId: string, email: string): Promise<{ cardholder?: Cardholder; error?: string }[]> {
     this.issuerCache.delete(userId);
-    const identity = this.identityOf(userId);
+    const identity = await this.identityOf(userId);
     if (!identity) return [];
     const out: { cardholder?: Cardholder; error?: string }[] = [];
-    if (!this.active(userId) && this.policyOf() !== 'DELEGATE') {
+    if (!await this.active(userId) && this.policyOf() !== 'DELEGATE') {
       try {
         out.push({ cardholder: await this.create(userId, { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) }) });
       } catch (err) {
@@ -151,10 +151,10 @@ export class CardholderService {
 
   /** One live cardholder per (user, provider). KYC data is forwarded upstream and not stored here. */
   async create(userId: string, input: CreateCardholderInput, providerName?: string): Promise<Cardholder> {
-    this.users.get(userId);
+    await this.users.get(userId);
     const provider = providerName ? this.providers.get(providerName) : this.providers.default();
     if (!this.providers.issuable(provider.name)) throw conflict('channel_disabled', '该发卡渠道已暂停开卡');
-    const existing = this.db
+    const existing = await this.db
       .prepare(`SELECT id FROM cardholders WHERE user_id = ? AND provider = ? AND status != 'DELETED'`)
       .get(userId, provider.name);
     if (existing) throw conflict('cardholder_exists', `User already has a cardholder on ${provider.name}`);
@@ -173,7 +173,7 @@ export class CardholderService {
       created_at: now,
       updated_at: now,
     };
-    this.db
+    await this.db
       .prepare(
         `INSERT INTO cardholders (id, user_id, provider, provider_cardholder_id, type, email, status, raw_status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -183,9 +183,9 @@ export class CardholderService {
   }
 
   /** The user's live cardholder on a channel (default: the default channel), or null. */
-  active(userId: string, channel?: string): Cardholder | null {
+  async active(userId: string, channel?: string): Promise<Cardholder | null> {
     const provider = channel ?? this.providers.defaultNameOf();
-    return this.listByUser(userId).filter((c) => c.provider === provider && c.status !== 'DELETED').at(-1) ?? null;
+    return (await this.listByUser(userId)).filter((c) => c.provider === provider && c.status !== 'DELETED').at(-1) ?? null;
   }
 
   /**
@@ -203,8 +203,8 @@ export class CardholderService {
 
   private async issuingHolder(userId: string, email: string, channel?: string): Promise<Cardholder> {
     const policy = this.policyOf(channel);
-    const existing = this.active(userId, channel);
-    const identity = this.identityOf(userId);
+    const existing = await this.active(userId, channel);
+    const identity = await this.identityOf(userId);
     if (policy === 'INDIVIDUAL' && !identity) throw new AppError(403, 'kyc_required', '该发卡渠道只开实名卡，请先完成实名认证');
     if (!existing) {
       return this.create(userId, identity && policy !== 'DELEGATE' ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
@@ -215,7 +215,7 @@ export class CardholderService {
     let ch = existing;
     if (!ch.upgradeRequestedAt || ch.syncError) {
       await this.syncIdentity(userId);
-      ch = this.get(ch.id);
+      ch = await this.get(ch.id);
     }
     if (ch.type === 'DELEGATE' && ch.upgradeRequestedAt) ch = await this.refresh(ch.id).catch(() => this.get(ch.id));
     if (ch.type === 'INDIVIDUAL') return ch;
@@ -231,19 +231,19 @@ export class CardholderService {
    * Failures are recorded per cardholder and returned, never thrown, so one channel cannot block another.
    */
   async syncIdentity(userId: string): Promise<{ cardholder: Cardholder; error?: string }[]> {
-    const identity = this.identityOf(userId);
+    const identity = await this.identityOf(userId);
     if (!identity) return [];
     const out: { cardholder: Cardholder; error?: string }[] = [];
-    for (const ch of this.listByUser(userId)) {
+    for (const ch of await this.listByUser(userId)) {
       if (ch.type !== 'DELEGATE' || ch.status === 'DELETED' || ch.status === 'DISABLED' || this.policyOf(ch.provider) === 'DELEGATE') continue;
       try {
         const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...toProviderIdentity(identity), type: 'INDIVIDUAL' });
-        this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);
-        out.push({ cardholder: this.saveStatus(ch.id, upstream) });
+        await this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);
+        out.push({ cardholder: await this.saveStatus(ch.id, upstream) });
       } catch (err) {
         const error = (err instanceof Error ? err.message : String(err)).slice(0, 500);
-        this.db.prepare('UPDATE cardholders SET sync_error = ?, updated_at = ? WHERE id = ?').run(error, nowIso(), ch.id);
-        out.push({ cardholder: this.get(ch.id), error });
+        await this.db.prepare('UPDATE cardholders SET sync_error = ?, updated_at = ? WHERE id = ?').run(error, nowIso(), ch.id);
+        out.push({ cardholder: await this.get(ch.id), error });
       }
     }
     return out;
@@ -254,52 +254,52 @@ export class CardholderService {
    * cardholders, so the next approval syncs from scratch. Cardholders already upgraded upstream stay
    * INDIVIDUAL there (with the identity they were upgraded with).
    */
-  resetUpgrade(userId: string): void {
-    this.db
+  async resetUpgrade(userId: string): Promise<void> {
+    await this.db
       .prepare(`UPDATE cardholders SET upgrade_requested_at = NULL, sync_error = NULL, updated_at = ? WHERE user_id = ? AND type = 'DELEGATE'`)
       .run(nowIso(), userId);
   }
 
-  get(id: string): Cardholder {
-    const row = this.db.prepare('SELECT * FROM cardholders WHERE id = ?').get(id) as Row | undefined;
+  async get(id: string): Promise<Cardholder> {
+    const row = await this.db.prepare('SELECT * FROM cardholders WHERE id = ?').get(id) as Row | undefined;
     if (!row) throw notFound('Cardholder');
     return toCardholder(row);
   }
 
-  listByUser(userId: string): Cardholder[] {
-    return (this.db.prepare('SELECT * FROM cardholders WHERE user_id = ? ORDER BY created_at').all(userId) as unknown as Row[]).map(toCardholder);
+  async listByUser(userId: string): Promise<Cardholder[]> {
+    return (await this.db.prepare('SELECT * FROM cardholders WHERE user_id = ? ORDER BY created_at').all(userId) as unknown as Row[]).map(toCardholder);
   }
 
   async update(id: string, input: UpdateCardholderInput): Promise<Cardholder> {
-    const ch = this.get(id);
+    const ch = await this.get(id);
     const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, input);
     return this.saveStatus(ch.id, upstream);
   }
 
   /** Pull the latest status from upstream (use when a webhook may have been missed). */
   async refresh(id: string): Promise<Cardholder> {
-    const ch = this.get(id);
+    const ch = await this.get(id);
     const upstream = await this.providers.get(ch.provider).getCardholder(ch.providerCardholderId);
     return this.saveStatus(ch.id, upstream);
   }
 
   /** Called by the webhook pipeline. Returns false when the cardholder is unknown locally. */
-  applyStatus(provider: string, providerCardholderId: string, status: CardholderStatus, type?: CardholderType): boolean {
+  async applyStatus(provider: string, providerCardholderId: string, status: CardholderStatus, type?: CardholderType): Promise<boolean> {
     this.issuerCache.clear();
     if (type) {
-      this.db
+      await this.db
         .prepare('UPDATE cardholders SET type = ?, updated_at = ? WHERE provider = ? AND provider_cardholder_id = ?')
         .run(type, nowIso(), provider, providerCardholderId);
     }
-    const res = this.db
+    const res = await this.db
       .prepare('UPDATE cardholders SET status = ?, raw_status = ?, updated_at = ? WHERE provider = ? AND provider_cardholder_id = ?')
       .run(status, status, nowIso(), provider, providerCardholderId);
     return Number(res.changes) > 0;
   }
 
-  private saveStatus(id: string, upstream: ProviderCardholder): Cardholder {
-    this.issuerCache.delete(this.get(id).userId);
-    this.db
+  private async saveStatus(id: string, upstream: ProviderCardholder): Promise<Cardholder> {
+    this.issuerCache.delete((await this.get(id)).userId);
+    await this.db
       .prepare('UPDATE cardholders SET status = ?, raw_status = ?, type = COALESCE(?, type), updated_at = ? WHERE id = ?')
       .run(upstream.status, upstream.rawStatus, upstream.type ?? null, nowIso(), id);
     return this.get(id);

@@ -80,15 +80,15 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     s.admin.audit(admin(req).id, action, target, detail, req.ip);
 
   app.get('/overview', async () => {
-    const users = s.users.search(undefined, 1, 0).total;
+    const users = (await s.users.search(undefined, 1, 0)).total;
     return {
       users,
-      cards: s.cards.countByStatus(),
-      wallets: s.wallet.totals(),
-      feeRevenue: s.wallet.feeRevenue(),
-      commissionPaid: s.wallet.commissionTotals(),
-      reviewCount: s.transactions.list({ review: true, limit: 1 }).total,
-      kycPending: s.kyc.countPending(),
+      cards: await s.cards.countByStatus(),
+      wallets: await s.wallet.totals(),
+      feeRevenue: await s.wallet.feeRevenue(),
+      commissionPaid: await s.wallet.commissionTotals(),
+      reviewCount: (await s.transactions.list({ review: true, limit: 1 })).total,
+      kycPending: await s.kyc.countPending(),
     };
   });
 
@@ -100,16 +100,16 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.get('/users/:id', async (req) => {
     const { id } = idParam.parse(req.params);
     return {
-      user: s.users.get(id),
-      cardholders: s.cardholders.listByUser(id),
-      kyc: s.kyc.listByUser(id),
-      balances: s.wallet.balances(id),
-      cards: s.cards.listByUser(id),
-      ledger: s.wallet.entries(id, 50),
-      feeRules: s.fees.listRules({ userId: id }),
-      referral: s.referrals.info(id),
-      referrals: s.referrals.referralsOf(id, 100),
-      commissions: s.referrals.commissionsOf(id, 50),
+      user: await s.users.get(id),
+      cardholders: await s.cardholders.listByUser(id),
+      kyc: await s.kyc.listByUser(id),
+      balances: await s.wallet.balances(id),
+      cards: await s.cards.listByUser(id),
+      ledger: await s.wallet.entries(id, 50),
+      feeRules: await s.fees.listRules({ userId: id }),
+      referral: await s.referrals.info(id),
+      referrals: await s.referrals.referralsOf(id, 100),
+      commissions: await s.referrals.commissionsOf(id, 50),
     };
   });
   // Referral settings of a user: their commission rate as a referrer, and their own referrer.
@@ -120,15 +120,15 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
       commissionBps: z.number().int().min(0).max(10_000).nullable().optional(),
       referrerEmail: z.string().trim().max(200).nullable().optional(),
     }).parse(req.body);
-    const before = s.referrals.info(id);
-    if (body.commissionBps !== undefined) s.referrals.setCommissionRate(id, body.commissionBps);
+    const before = await s.referrals.info(id);
+    if (body.commissionBps !== undefined) await s.referrals.setCommissionRate(id, body.commissionBps);
     if (body.referrerEmail !== undefined) {
-      const referrer = body.referrerEmail ? s.users.findByEmail(body.referrerEmail) : null;
+      const referrer = body.referrerEmail ? await s.users.findByEmail(body.referrerEmail) : null;
       if (body.referrerEmail && !referrer) throw new AppError(404, 'referrer_not_found', `找不到用户 ${body.referrerEmail}`);
-      s.referrals.setReferrer(id, referrer?.id ?? null);
+      await s.referrals.setReferrer(id, referrer?.id ?? null);
     }
-    const after = s.referrals.info(id);
-    audit(req, 'user.referral', { type: 'user', id }, {
+    const after = await s.referrals.info(id);
+    await audit(req, 'user.referral', { type: 'user', id }, {
       before: { commissionBps: before.commissionBps, referrer: before.referrer?.email ?? null },
       after: { commissionBps: after.commissionBps, referrer: after.referrer?.email ?? null },
     });
@@ -137,7 +137,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.post('/users/:id/adjust', async (req) => {
     elevated(req);
     const { id } = idParam.parse(req.params);
-    s.users.get(id);
+    await s.users.get(id);
     const body = z.object({ currency, amount: z.number().int().min(-100_000_000).max(100_000_000), reason }).parse(req.body);
     return s.admin.adjustBalance(admin(req).id, id, body.currency, body.amount, body.reason, req.ip);
   });
@@ -146,22 +146,22 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const { id } = idParam.parse(req.params);
     const limit = z.number().int().min(0).max(1000).nullable().optional();
     const body = z.object({ maxCards: limit, maxSingleUseCards: limit }).parse(req.body);
-    const user = s.users.setMaxCards(id, { regular: body.maxCards, singleUse: body.maxSingleUseCards });
-    audit(req, 'user.max_cards', { type: 'user', id }, body);
+    const user = await s.users.setMaxCards(id, { regular: body.maxCards, singleUse: body.maxSingleUseCards });
+    await audit(req, 'user.max_cards', { type: 'user', id }, body);
     return user;
   });
   app.post('/users/:id/disable', async (req) => {
     const { id } = idParam.parse(req.params);
     if (id === admin(req).id) throw new AppError(400, 'cannot_disable_self', '不能停用自己的账户');
     const body = z.object({ reason }).parse(req.body);
-    const user = s.users.setDisabled(id, true);
-    audit(req, 'user.disable', { type: 'user', id }, body);
+    const user = await s.users.setDisabled(id, true);
+    await audit(req, 'user.disable', { type: 'user', id }, body);
     return user;
   });
   app.post('/users/:id/enable', async (req) => {
     const { id } = idParam.parse(req.params);
-    const user = s.users.setDisabled(id, false);
-    audit(req, 'user.enable', { type: 'user', id });
+    const user = await s.users.setDisabled(id, false);
+    await audit(req, 'user.enable', { type: 'user', id });
     return user;
   });
 
@@ -172,22 +172,22 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   });
   app.get('/kyc/:id', async (req) => {
     const { id } = idParam.parse(req.params);
-    const sub = s.kyc.get(id);
+    const sub = await s.kyc.get(id);
     // Reading someone's identity is itself audited.
-    audit(req, 'kyc.view', { type: 'kyc', id });
+    await audit(req, 'kyc.view', { type: 'kyc', id });
     return {
       submission: sub,
-      identity: s.kyc.identity(id),
-      documents: s.kyc.documents(id),
-      user: s.users.get(sub.userId),
-      cardholders: s.cardholders.listByUser(sub.userId),
-      history: s.kyc.listByUser(sub.userId).filter((h) => h.id !== id),
+      identity: await s.kyc.identity(id),
+      documents: await s.kyc.documents(id),
+      user: await s.users.get(sub.userId),
+      cardholders: await s.cardholders.listByUser(sub.userId),
+      history: (await s.kyc.listByUser(sub.userId)).filter((h) => h.id !== id),
     };
   });
   app.get('/kyc/:id/documents/:docId', async (req, reply) => {
     const { id, docId } = z.object({ id: z.uuid(), docId: z.uuid() }).parse(req.params);
-    const doc = s.kyc.document(id, docId);
-    audit(req, 'kyc.view_document', { type: 'kyc', id }, { document: docId, kind: doc.kind });
+    const doc = await s.kyc.document(id, docId);
+    await audit(req, 'kyc.view_document', { type: 'kyc', id }, { document: docId, kind: doc.kind });
     return reply
       .header('Content-Type', doc.mime)
       .header('Cache-Control', 'no-store')
@@ -197,27 +197,27 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   });
   app.post('/kyc/:id/approve', async (req) => {
     const { id } = idParam.parse(req.params);
-    const sub = s.kyc.approve(id, admin(req).id);
-    audit(req, 'kyc.approve', { type: 'kyc', id }, { userId: sub.userId });
+    const sub = await s.kyc.approve(id, admin(req).id);
+    await audit(req, 'kyc.approve', { type: 'kyc', id }, { userId: sub.userId });
     // Start the issuer's own check now (default channel) and push to every other channel;
     // per-channel failures are recorded and can be retried.
-    const sync = await s.cardholders.startVerification(sub.userId, s.users.get(sub.userId).email);
+    const sync = await s.cardholders.startVerification(sub.userId, (await s.users.get(sub.userId)).email);
     return { submission: sub, sync };
   });
   app.post('/kyc/:id/reject', async (req) => {
     const { id } = idParam.parse(req.params);
     const body = z.object({ reason }).parse(req.body);
-    const sub = s.kyc.reject(id, admin(req).id, body.reason);
-    audit(req, 'kyc.reject', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
+    const sub = await s.kyc.reject(id, admin(req).id, body.reason);
+    await audit(req, 'kyc.reject', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
     return { submission: sub };
   });
   app.post('/kyc/:id/revoke', async (req) => {
     elevated(req);
     const { id } = idParam.parse(req.params);
     const body = z.object({ reason }).parse(req.body);
-    const sub = s.kyc.revoke(id, admin(req).id, body.reason);
-    s.cardholders.resetUpgrade(sub.userId);
-    audit(req, 'kyc.revoke', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
+    const sub = await s.kyc.revoke(id, admin(req).id, body.reason);
+    await s.cardholders.resetUpgrade(sub.userId);
+    await audit(req, 'kyc.revoke', { type: 'kyc', id }, { userId: sub.userId, reason: body.reason });
     return { submission: sub };
   });
   app.post('/cardholders/:id/refresh', async (req) => {
@@ -227,7 +227,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.post('/users/:id/kyc-sync', async (req) => {
     const { id } = idParam.parse(req.params);
     const sync = await s.cardholders.syncIdentity(id);
-    audit(req, 'kyc.sync', { type: 'user', id }, { results: sync.map((r) => ({ provider: r.cardholder.provider, error: r.error ?? null })) });
+    await audit(req, 'kyc.sync', { type: 'user', id }, { results: sync.map((r) => ({ provider: r.cardholder.provider, error: r.error ?? null })) });
     return { sync };
   });
 
@@ -240,7 +240,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     app.post(`/cards/:id/${action}`, async (req) => {
       const { id } = idParam.parse(req.params);
       const card = await s.cards[action](id);
-      audit(req, `card.${action}`, { type: 'card', id });
+      await audit(req, `card.${action}`, { type: 'card', id });
       return card;
     });
   }
@@ -248,7 +248,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.post('/cards/:id/delete', async (req) => {
     const { id } = idParam.parse(req.params);
     const card = await s.cards.remove(id);
-    audit(req, 'card.delete', { type: 'card', id }, {
+    await audit(req, 'card.delete', { type: 'card', id }, {
       userId: card.userId, provider: card.provider, currency: card.currency, amount: card.allocatedAmount,
       issueFee: card.issueFee, failureReason: card.failureReason, createdAt: card.createdAt,
     });
@@ -261,9 +261,9 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const { id } = idParam.parse(req.params);
     const amount = z.number().int().min(1).max(100_000_000);
     const body = z.object({ amount: amount.nullable().optional(), perTransactionLimit: amount.nullable().optional(), reason }).parse(req.body);
-    const before = s.cards.get(id);
+    const before = await s.cards.get(id);
     const card = await s.cards.adjustLimits(id, { amount: body.amount, perTransactionLimit: body.perTransactionLimit });
-    audit(req, 'card.limits', { type: 'card', id }, {
+    await audit(req, 'card.limits', { type: 'card', id }, {
       reason: body.reason, currency: card.currency,
       before: { allocated: before.allocatedAmount, limits: before.controls.limits },
       after: { allocated: card.allocatedAmount, limits: card.controls.limits },
@@ -279,57 +279,57 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.post('/transactions/:id/resolve', async (req) => {
     const { id } = idParam.parse(req.params);
     const { note } = z.object({ note: reason }).parse(req.body);
-    const tx = s.transactions.resolveReview(id, admin(req).id, note);
-    audit(req, 'transaction.resolve', { type: 'transaction', id }, { note });
+    const tx = await s.transactions.resolveReview(id, admin(req).id, note);
+    await audit(req, 'transaction.resolve', { type: 'transaction', id }, { note });
     return tx;
   });
 
   // ---------- issuing channels ----------
-  app.get('/channels', async () => ({ items: s.channels.list(), defaultChannel: s.providers.defaultNameOf(), creatableTypes: s.channels.creatableTypes() }));
+  app.get('/channels', async () => ({ items: await s.channels.list(), defaultChannel: s.providers.defaultNameOf(), creatableTypes: s.channels.creatableTypes() }));
   app.post('/channels', async (req, reply) => {
     elevated(req);
     const body = channelBody.extend({ name: z.string(), type: z.enum(CHANNEL_TYPES) }).parse(req.body);
-    let ch = s.channels.create({ name: body.name, type: body.type, displayName: body.displayName, config: body.config ?? {} });
-    if (body.singleUse === false) ch = s.channels.update(ch.name, { singleUse: false });
-    audit(req, 'channel.create', { type: 'channel', id: ch.name }, { type: ch.type, displayName: ch.displayName, config: ch.config });
+    let ch = await s.channels.create({ name: body.name, type: body.type, displayName: body.displayName, config: body.config ?? {} });
+    if (body.singleUse === false) ch = await s.channels.update(ch.name, { singleUse: false });
+    await audit(req, 'channel.create', { type: 'channel', id: ch.name }, { type: ch.type, displayName: ch.displayName, config: ch.config });
     return reply.status(201).send(ch);
   });
   app.post('/channels/:name', async (req) => {
     elevated(req);
     const { name } = channelParam.parse(req.params);
     const body = channelBody.partial().parse(req.body);
-    const ch = s.channels.update(name, body);
+    const ch = await s.channels.update(name, body);
     // Secrets never reach the audit log: only which ones were changed.
     const changed = Object.entries(body.config ?? {}).filter(([k, v]) => /secret|key/i.test(k) && v).map(([k]) => k);
-    audit(req, 'channel.update', { type: 'channel', id: name }, { displayName: body.displayName, sortOrder: body.sortOrder, singleUse: body.singleUse, config: ch.config, secretsChanged: changed });
+    await audit(req, 'channel.update', { type: 'channel', id: name }, { displayName: body.displayName, sortOrder: body.sortOrder, singleUse: body.singleUse, config: ch.config, secretsChanged: changed });
     return ch;
   });
   app.post('/channels/:name/enable', async (req) => {
     elevated(req);
     const { name } = channelParam.parse(req.params);
-    audit(req, 'channel.enable', { type: 'channel', id: name });
+    await audit(req, 'channel.enable', { type: 'channel', id: name });
     return s.channels.setEnabled(name, true);
   });
   app.post('/channels/:name/disable', async (req) => {
     elevated(req);
     const { name } = channelParam.parse(req.params);
     const body = z.object({ reason }).parse(req.body);
-    const ch = s.channels.setEnabled(name, false);
-    audit(req, 'channel.disable', { type: 'channel', id: name }, body);
+    const ch = await s.channels.setEnabled(name, false);
+    await audit(req, 'channel.disable', { type: 'channel', id: name }, body);
     return ch;
   });
   app.post('/channels/:name/default', async (req) => {
     elevated(req);
     const { name } = channelParam.parse(req.params);
-    const ch = s.channels.setDefault(name);
-    audit(req, 'channel.default', { type: 'channel', id: name });
+    const ch = await s.channels.setDefault(name);
+    await audit(req, 'channel.default', { type: 'channel', id: name });
     return ch;
   });
   app.post('/channels/:name/delete', async (req) => {
     elevated(req);
     const { name } = channelParam.parse(req.params);
-    s.channels.remove(name);
-    audit(req, 'channel.delete', { type: 'channel', id: name });
+    await s.channels.remove(name);
+    await audit(req, 'channel.delete', { type: 'channel', id: name });
     return { ok: true };
   });
   app.post('/channels/:name/test', async (req) => {
@@ -342,34 +342,34 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   });
 
   // ---------- card products & fees ----------
-  const productView = (p: CardProduct) => ({
+  const productView = async (p: CardProduct) => ({
     ...p,
     channel: s.cards.channelOf(p),
-    fees: s.fees.productFees(p.id),
+    fees: await s.fees.productFees(p.id),
     /** The product's channel issues single-use cards right now. */
     singleUseAvailable: s.providers.singleUse(s.cards.channelOf(p)),
     /** Ranges in effect (own or platform default). */
     ranges: { regular: s.cards.amountRange(p, 'regular'), singleUse: s.cards.amountRange(p, 'singleUse') },
   });
-  const saveProduct = (req: FastifyRequest, id?: string) => {
+  const saveProduct = async (req: FastifyRequest, id?: string) => {
     const { fees, ...body } = productBody.parse(req.body);
     if (body.provider && !s.providers.has(body.provider)) throw new AppError(400, 'unknown_channel', `渠道 ${body.provider} 不存在`);
     // Cards already issued stay on their channel; moving a product only affects new cards.
-    if (id && body.provider === undefined) body.provider = s.fees.getProduct(id).provider;
+    if (id && body.provider === undefined) body.provider = (await s.fees.getProduct(id)).provider;
     if (!id && !body.provider) throw new AppError(400, 'channel_required', '请选择发卡渠道');
-    const types = body.cardTypes ?? (id ? s.fees.getProduct(id).cardTypes : 'ALL');
+    const types = body.cardTypes ?? (id ? (await s.fees.getProduct(id)).cardTypes : 'ALL');
     if (types === 'SINGLE_USE' && !s.providers.singleUse(body.provider ?? s.providers.defaultNameOf())) {
       throw new AppError(400, 'single_use_unavailable', '所选渠道不支持（或未开启）一次性卡');
     }
-    const p = s.fees.saveProduct({ ...(id ? { id } : {}), ...body });
-    if (fees) s.fees.setProductFees(p.id, fees);
+    const p = await s.fees.saveProduct({ ...(id ? { id } : {}), ...body });
+    if (fees) await s.fees.setProductFees(p.id, fees);
     return productView(p);
   };
   // ---------- coupons ----------
-  const couponView = (c: Coupon) => ({
+  const couponView = async (c: Coupon) => ({
     ...c,
-    referrerEmail: c.referrerId ? (s.db.prepare('SELECT email FROM users WHERE id = ?').get(c.referrerId) as { email: string } | undefined)?.email ?? null : null,
-    productName: c.productId ? (s.fees.listProducts().find((p) => p.id === c.productId)?.name ?? null) : null,
+    referrerEmail: c.referrerId ? (await s.db.prepare('SELECT email FROM users WHERE id = ?').get(c.referrerId) as { email: string } | undefined)?.email ?? null : null,
+    productName: c.productId ? ((await s.fees.listProducts()).find((p) => p.id === c.productId)?.name ?? null) : null,
   });
   const couponBody = z.object({
     code: z.string().trim().min(1, '请填写券码').max(32),
@@ -387,73 +387,73 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     referrerEmail: z.string().trim().max(200).nullable().optional(),
     note: z.string().trim().max(200).nullable().optional(),
   });
-  const saveCoupon = (req: FastifyRequest, id?: string) => {
+  const saveCoupon = async (req: FastifyRequest, id?: string) => {
     const { referrerEmail, ...body } = couponBody.parse(req.body);
     let referrerId: string | null | undefined;
     if (referrerEmail !== undefined) {
-      const u = referrerEmail ? s.users.findByEmail(referrerEmail) : null;
+      const u = referrerEmail ? await s.users.findByEmail(referrerEmail) : null;
       if (referrerEmail && !u) throw new AppError(404, 'referrer_not_found', `找不到分佣者 ${referrerEmail}`);
       referrerId = u?.id ?? null;
     }
-    if (body.productId) s.fees.getProduct(body.productId);
+    if (body.productId) await s.fees.getProduct(body.productId);
     return s.coupons.save({ ...body, ...(referrerId !== undefined ? { referrerId } : {}) }, id);
   };
-  app.get('/coupons', async () => ({ items: s.coupons.list().map(couponView) }));
-  app.get('/coupons/:id/redemptions', async (req) => ({ items: s.coupons.redemptions(idParam.parse(req.params).id) }));
+  app.get('/coupons', async () => ({ items: await Promise.all((await s.coupons.list()).map(couponView)) }));
+  app.get('/coupons/:id/redemptions', async (req) => ({ items: await s.coupons.redemptions(idParam.parse(req.params).id) }));
   app.post('/coupons', async (req, reply) => {
     elevated(req);
-    const c = saveCoupon(req);
-    audit(req, 'coupon.create', { type: 'coupon', id: c.id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId });
-    return reply.status(201).send(couponView(c));
+    const c = await saveCoupon(req);
+    await audit(req, 'coupon.create', { type: 'coupon', id: c.id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId });
+    return reply.status(201).send(await couponView(c));
   });
   app.post('/coupons/:id', async (req) => {
     elevated(req);
     const { id } = idParam.parse(req.params);
-    const c = saveCoupon(req, id);
-    audit(req, 'coupon.update', { type: 'coupon', id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId, enabled: c.enabled });
+    const c = await saveCoupon(req, id);
+    await audit(req, 'coupon.update', { type: 'coupon', id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId, enabled: c.enabled });
     return couponView(c);
   });
   for (const [action, on] of [['enable', true], ['disable', false]] as const) {
     app.post(`/coupons/:id/${action}`, async (req) => {
       const { id } = idParam.parse(req.params);
-      const c = s.coupons.setEnabled(id, on);
-      audit(req, `coupon.${action}`, { type: 'coupon', id }, { code: c.code });
+      const c = await s.coupons.setEnabled(id, on);
+      await audit(req, `coupon.${action}`, { type: 'coupon', id }, { code: c.code });
       return couponView(c);
     });
   }
 
-  app.get('/products', async () => ({ items: s.fees.listProducts().map(productView) }));
+  app.get('/products', async () => ({ items: await Promise.all((await s.fees.listProducts()).map(productView)) }));
   app.post('/products', async (req, reply) => {
     elevated(req);
-    const p = saveProduct(req);
-    audit(req, 'product.create', { type: 'product', id: p.id }, p);
+    const p = await saveProduct(req);
+    await audit(req, 'product.create', { type: 'product', id: p.id }, p);
     return reply.status(201).send(p);
   });
   app.post('/products/:id', async (req) => {
     elevated(req);
     const { id } = idParam.parse(req.params);
-    const p = saveProduct(req, id);
-    audit(req, 'product.update', { type: 'product', id }, p);
+    const p = await saveProduct(req, id);
+    await audit(req, 'product.update', { type: 'product', id }, p);
     return p;
   });
 
   app.get('/fee-rules', async (req) => {
     const q = z.object({ kind: feeKind.optional(), userId: z.uuid().optional(), scope: z.enum(['global', 'user', 'all']).default('all') }).parse(req.query);
-    return { items: s.fees.listRules({ kind: q.kind, userId: q.userId ?? (q.scope === 'global' ? null : undefined) }).filter((r) => q.scope !== 'user' || r.userId) };
+    return { items: (await s.fees.listRules({ kind: q.kind, userId: q.userId ?? (q.scope === 'global' ? null : undefined) })).filter((r) => q.scope !== 'user' || r.userId) };
   });
   app.post('/fee-rules', async (req) => {
     elevated(req);
     const body = ruleBody.parse(req.body);
-    if (body.userId) s.users.get(body.userId);
-    const rule = s.fees.upsertRule(body);
-    audit(req, 'fee_rule.upsert', { type: 'fee_rule', id: rule.id }, rule);
+    if (body.userId) await s.users.get(body.userId);
+    const rule = await s.fees.upsertRule(body);
+    await audit(req, 'fee_rule.upsert', { type: 'fee_rule', id: rule.id }, rule);
     return rule;
   });
   app.post('/fee-rules/:id/delete', async (req) => {
     elevated(req);
     const { id } = idParam.parse(req.params);
-    const rule = s.fees.deleteRule(id);
-    audit(req, 'fee_rule.delete', { type: 'fee_rule', id }, rule);
+    const rule = await s.fees.deleteRule(id);
+    await audit(req, 'fee_rule.delete', { type: 'fee_rule', id }, rule);
     return { ok: true };
   });
 
@@ -466,21 +466,21 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     elevated(req);
     const { id } = idParam.parse(req.params);
     const body = z.object({ txId: z.string().trim().max(200).optional(), reason }).parse(req.body);
-    const before = s.deposits.get(id);
+    const before = await s.deposits.get(id);
     if (before.status === 'PAID') throw new AppError(409, 'already_paid', '订单已到账');
-    const result = s.deposits.markPaid(id, { txId: body.txId || null, paidBy: admin(req).id });
-    audit(req, 'deposit.mark_paid', { type: 'deposit', id }, { ...body, amount: before.amount, currency: before.currency, previousStatus: before.status });
+    const result = await s.deposits.markPaid(id, { txId: body.txId || null, paidBy: admin(req).id });
+    await audit(req, 'deposit.mark_paid', { type: 'deposit', id }, { ...body, amount: before.amount, currency: before.currency, previousStatus: before.status });
     return result;
   });
 
   // ---------- system settings ----------
-  const settingsView = () => ({
+  const settingsView = async () => ({
     smtp: { ...s.settings.view('smtp'), activeSource: s.mailer.source },
     cards: s.settings.view('cards'),
     bepusdt: { ...s.settings.view('bepusdt'), notifyUrl: s.deposits.notifyUrl('bepusdt') },
     epay: { ...s.settings.view('epay'), notifyUrl: s.deposits.notifyUrl('epay'), returnUrl: s.deposits.returnUrl('epay', '<订单号>'), typeChoices: EPAY_TYPES },
     deposits: s.deposits.options(),
-    currencies: { card: s.settings.get('currencies').card, ...s.deposits.currencySupport(), choices: PLATFORM_CURRENCIES, updatedAt: s.settings.updatedAt('currencies') },
+    currencies: { card: (s.settings.get('currencies')).card, ...s.deposits.currencySupport(), choices: PLATFORM_CURRENCIES, updatedAt: s.settings.updatedAt('currencies') },
   });
   app.get('/settings', async () => settingsView());
   // Secret fields: omit to keep, '' to clear. They never appear in responses or the audit log.
@@ -492,8 +492,8 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     elevated(req);
     const body = smtpSchema.extend({ password: z.string().max(500).optional() }).parse(req.body);
     if (body.enabled && !body.host) throw new AppError(400, 'smtp_host_required', '启用 SMTP 需要填写服务器地址');
-    s.settings.set('smtp', body, admin(req).id);
-    audit(req, 'settings.smtp', { type: 'settings', id: 'smtp' }, strip(body, 'password'));
+    await s.settings.set('smtp', body, admin(req).id);
+    await audit(req, 'settings.smtp', { type: 'settings', id: 'smtp' }, strip(body, 'password'));
     return settingsView();
   });
   app.post('/settings/smtp/test', async (req) => {
@@ -504,21 +504,21 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     } catch (err) {
       throw new AppError(424, 'smtp_failed', `发送失败：${err instanceof Error ? err.message : String(err)}`);
     }
-    audit(req, 'settings.smtp_test', { type: 'settings', id: 'smtp' }, { to });
+    await audit(req, 'settings.smtp_test', { type: 'settings', id: 'smtp' }, { to });
     return { ok: true };
   });
   app.post('/settings/cards', async (req) => {
     elevated(req);
     const body = cardLimitSchema.parse(req.body);
-    s.settings.set('cards', body, admin(req).id);
-    audit(req, 'settings.cards', { type: 'settings', id: 'cards' }, body);
+    await s.settings.set('cards', body, admin(req).id);
+    await audit(req, 'settings.cards', { type: 'settings', id: 'cards' }, body);
     return settingsView();
   });
   app.post('/settings/currencies', async (req) => {
     elevated(req);
     const body = currencySettingsSchema.parse(req.body);
-    s.settings.set('currencies', body, admin(req).id);
-    audit(req, 'settings.currencies', { type: 'settings', id: 'currencies' }, body);
+    await s.settings.set('currencies', body, admin(req).id);
+    await audit(req, 'settings.currencies', { type: 'settings', id: 'currencies' }, body);
     return settingsView();
   });
   app.post('/settings/bepusdt', async (req) => {
@@ -528,8 +528,8 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     if (body.minAmount > body.maxAmount) throw new AppError(400, 'invalid_limits', '最小金额不能大于最大金额');
     const hasToken = body.token !== undefined ? body.token !== '' : Boolean(s.settings.secret('bepusdt', 'token'));
     if (body.enabled && (!body.baseUrl || !hasToken)) throw new AppError(400, 'bepusdt_incomplete', '启用前请填写 API 地址和对接令牌');
-    s.settings.set('bepusdt', body, admin(req).id);
-    audit(req, 'settings.bepusdt', { type: 'settings', id: 'bepusdt' }, strip(body, 'token'));
+    await s.settings.set('bepusdt', body, admin(req).id);
+    await audit(req, 'settings.bepusdt', { type: 'settings', id: 'bepusdt' }, strip(body, 'token'));
     return settingsView();
   });
 
@@ -541,8 +541,8 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const hasKey = body.key !== undefined ? body.key !== '' : Boolean(s.settings.secret('epay', 'key'));
     if (body.enabled && (!body.baseUrl || !body.pid || !hasKey)) throw new AppError(400, 'epay_incomplete', '启用前请填写接口地址、商户 ID 和商户密钥');
     if (body.enabled && !Object.values(body.rates).some((r) => Number(r) > 0)) throw new AppError(400, 'epay_no_rate', '启用前请至少为一个币种填写汇率');
-    s.settings.set('epay', body, admin(req).id);
-    audit(req, 'settings.epay', { type: 'settings', id: 'epay' }, strip(body, 'key'));
+    await s.settings.set('epay', body, admin(req).id);
+    await audit(req, 'settings.epay', { type: 'settings', id: 'epay' }, strip(body, 'key'));
     return settingsView();
   });
 
@@ -550,7 +550,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
   app.get('/emails', async (req) => {
     const q = z.object({ to: z.string().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }).parse(req.query);
     // Bodies hold live links and codes: admins see delivery status only.
-    return { items: s.mailer.list({ to: q.to, limit: q.limit }).map((m) => ({ ...m, subject: redactSubject(m.subject), bodyText: null })) };
+    return { items: (await s.mailer.list({ to: q.to, limit: q.limit })).map((m) => ({ ...m, subject: redactSubject(m.subject), bodyText: null })) };
   });
   app.get('/audit', async (req) => {
     const q = page.parse(req.query);

@@ -2,7 +2,7 @@
 
 上游发卡渠道采用适配器模式：业务层只依赖 `CardIssuingProvider` 接口，目前实现了 **Airwallex** 和本地 **Mock** 两个渠道。
 
-技术栈：Node ≥ 22.18（直接运行 `.ts`，不需要构建）、Fastify、Zod、`node:sqlite`。
+技术栈：Node ≥ 22.18（直接运行 `.ts`，不需要构建）、Fastify、Zod、PostgreSQL（`pg`；本地开发和测试用内嵌的 PGlite）。
 
 ## 快速开始
 
@@ -173,9 +173,23 @@ npm run typecheck
 ## 部署与更新
 
 - 页面（`/`、`/admin/`）不缓存；页面里的脚本和样式地址带内容哈希（`/v/<哈希>/assets/app.js`），文件一变地址就变，新地址可长期缓存。所以更新后用户刷新页面即可拿到新版本，不受浏览器或反向代理（如宝塔默认给 js/css 加的 `expires 12h`）缓存影响。
-- 更新：备份数据库 → `git pull` → `npm ci --omit=dev` → 重启。数据库结构在启动时自动升级，升级不可回退，回滚代码时要连同备份的数据库一起换回。
+- 更新：备份数据库（`pg_dump`）→ `git pull` → `npm ci --omit=dev` → 重启。数据库结构在启动时自动升级（`schema_migrations` 表记录版本），升级不可回退，回滚代码时要连同备份的数据库一起换回。
 - 宝塔等面板：启动命令用 `npm run start`，运行目录设为仓库根目录（`.env` 从运行目录读取）。
 
+### 数据库（PostgreSQL）
+
+- 生产环境在 `.env` 设置 `DATABASE_URL=postgres://用户:密码@主机:5432/库名`（PostgreSQL 13 及以上；连接池大小 `DATABASE_POOL_SIZE`，默认 10）。库必须是 UTF8 编码（`CREATE DATABASE vcard ENCODING 'UTF8' TEMPLATE template0;`，不是 UTF8 时应用拒绝启动）。应用启动时自动建表 / 升级表结构，数据库账号需要建表权限。宝塔可在"数据库 → PgSQL"里装 PostgreSQL 并建库。
+- 不设置 `DATABASE_URL` 时使用内嵌的 PostgreSQL（PGlite，数据在 `DATA_DIR/pg`，默认 `./data/pg`），只适合本地开发：同一时间只能有一个进程打开，启动要几秒到十几秒。
+- 写事务之间用一把事务级 advisory lock 串行化：余额检查和扣款在同一事务里，提交前不会被别的写事务插入，和之前 SQLite 的保证相同。读不受影响。
+- 测试同样跑在 PGlite 上（每个测试文件一个内嵌库，每个用例前清空所有表），不需要另装数据库。要在真实 PostgreSQL 上跑：`TEST_DATABASE_URL=postgres://… node --test --test-concurrency=1 "test/**/*.test.ts"`（会清空该库，用专门的测试库）。
+
+**从 SQLite 迁移（旧版本升级时做一次）**
+
+1. 停掉应用，备份 `data/app.db`（连同同目录的 `app.db-wal` / `app.db-shm`）。
+2. 建好空的 PostgreSQL 库，在 `.env` 设置 `DATABASE_URL`（`DATABASE_PATH` 不再使用，可以删掉）。
+3. 更新代码并安装依赖：`git pull` → `npm ci --omit=dev`。
+4. 导入：`npm run db:import-sqlite -- ./data/app.db`。脚本先把旧 SQLite 文件升级到最后的表结构，再在一个事务里按原插入顺序复制所有表，最后核对每张表的行数、钱包余额合计和流水合计，不一致就整体回滚。目标库已有数据时拒绝导入。
+5. 启动应用，登录后台检查用户、卡片、余额是否正常。旧的 `app.db` 保留作备份；`data/mock-issuer.json`（模拟渠道的卡）不受影响。
 ## 目录结构
 
 ```
@@ -194,7 +208,8 @@ src/
                        /v1/*                    需要 x-api-key
                        /webhooks/:provider      上游异步通知，由适配器验签
                        /remote-auth/:provider   上游同步调用的实时授权接口，由适配器验签
-  db/                SQLite 表结构与迁移
+  db/                PostgreSQL 连接（pg / PGlite）、事务、表结构与迁移
+scripts/             建管理员、演示数据、从 SQLite 导入 PostgreSQL
 ```
 
 ## 接入新渠道
@@ -222,7 +237,7 @@ src/
 
 **WALLET（钱包实时扣款）**
 - 开卡时不冻结钱，只给上游设置单笔限额（`perTransactionLimit`，必填）作为兜底，也可以再加一个总额上限（`amount`）。
-- 每笔授权由上游同步调用 `/remote-auth/:provider`，平台在**一个同步 SQLite 事务**里完成判断和冻结，不发任何网络请求，远低于 2.5 秒的时限：
+- 每笔授权由上游同步调用 `/remote-auth/:provider`，平台在**一个数据库事务**里完成判断和冻结（写事务串行执行），不发任何网络请求，远低于 2.5 秒的时限：
   - 检查：卡是否存在、卡是否为 ACTIVE、币种是否匹配、单笔限额、MCC 白名单、商户国家白名单、一次性卡是否已用过、钱包余额是否足够
   - 批准时 `available` → `held`；同一个请求 ID 重复调用时返回同样的结果
   - 平台内部出错时明确返回拒绝（fail-closed），不依赖上游的 default_action

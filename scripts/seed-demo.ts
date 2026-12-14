@@ -1,8 +1,9 @@
 // Seeds sample card products / fee rules (directly in the DB) and a demo account with data through the
 // running server's web app API (mock provider only).
-// Usage: npm run seed   (reads DEMO_EMAIL / DEMO_PASSWORD / PORT / DATABASE_PATH from .env)
+// Usage: npm run seed   (reads DEMO_EMAIL / DEMO_PASSWORD / PORT / DATABASE_URL from .env)
+// Needs a PostgreSQL server (DATABASE_URL): the embedded development database cannot be opened by two processes.
 
-import { openDatabase } from '../src/db/database.ts';
+import { databaseUrlFromEnv, openDatabase } from '../src/db/database.ts';
 import { FeeService } from '../src/services/fees.ts';
 
 const base = `http://localhost:${process.env.PORT ?? 3000}/app/api`;
@@ -14,20 +15,20 @@ if (!password) {
 }
 
 // ---------- pricing ----------
-const db = openDatabase(process.env.DATABASE_PATH ?? './data/app.db');
+const db = await openDatabase(databaseUrlFromEnv());
 const fees = new FeeService(db);
-if (fees.listProducts().length === 0) {
-  const std = fees.saveProduct({ name: 'Visa 标准卡', description: '订阅、日常线上消费', bin: '485932', sortOrder: 1 });
-  const ads = fees.saveProduct({ name: 'Mastercard 广告卡', description: '广告投放，高额度', bin: '532959', sortOrder: 2 });
-  fees.upsertRule({ kind: 'ISSUE', productId: std.id, currency: 'USD', fixedAmount: 100 });
-  fees.upsertRule({ kind: 'ISSUE', productId: ads.id, currency: 'USD', fixedAmount: 500 });
-  fees.upsertRule({ kind: 'DEPOSIT', currency: 'USD', rateBps: 100 });
-  fees.upsertRule({ kind: 'FX', rateBps: 150 });
-  fees.upsertRule({ kind: 'FX', currency: 'EUR', rateBps: 100 });
+if ((await fees.listProducts()).length === 0) {
+  const std = await fees.saveProduct({ name: 'Visa 标准卡', description: '订阅、日常线上消费', bin: '485932', sortOrder: 1 });
+  const ads = await fees.saveProduct({ name: 'Mastercard 广告卡', description: '广告投放，高额度', bin: '532959', sortOrder: 2 });
+  await fees.upsertRule({ kind: 'ISSUE', productId: std.id, currency: 'USD', fixedAmount: 100 });
+  await fees.upsertRule({ kind: 'ISSUE', productId: ads.id, currency: 'USD', fixedAmount: 500 });
+  await fees.upsertRule({ kind: 'DEPOSIT', currency: 'USD', rateBps: 100 });
+  await fees.upsertRule({ kind: 'FX', rateBps: 150 });
+  await fees.upsertRule({ kind: 'FX', currency: 'EUR', rateBps: 100 });
   console.log('Created 2 card products and sample fee rules.');
 }
-const products = fees.listProducts();
-db.close();
+const products = await fees.listProducts();
+await db.close();
 
 // ---------- demo account ----------
 let cookie = '';

@@ -116,24 +116,24 @@ export class CouponService {
     this.db = db;
   }
 
-  list(): Coupon[] {
-    return (this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c ORDER BY c.created_at DESC`).all() as unknown as Row[]).map(toCoupon);
+  async list(): Promise<Coupon[]> {
+    return (await this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c ORDER BY c.created_at DESC`).all() as unknown as Row[]).map(toCoupon);
   }
 
-  get(id: string): Coupon {
-    const row = this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c WHERE c.id = ?`).get(id) as Row | undefined;
+  async get(id: string): Promise<Coupon> {
+    const row = await this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c WHERE c.id = ?`).get(id) as Row | undefined;
     if (!row) throw notFound('Coupon');
     return toCoupon(row);
   }
 
-  findByCode(code: string): Coupon | undefined {
-    const row = this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c WHERE c.code = ?`).get(normalizeCode(code)) as Row | undefined;
+  async findByCode(code: string): Promise<Coupon | undefined> {
+    const row = await this.db.prepare(`SELECT c.*, ${USED_SQL} AS used FROM coupons c WHERE c.code = ?`).get(normalizeCode(code)) as Row | undefined;
     return row ? toCoupon(row) : undefined;
   }
 
   /** Create (no id) or update a coupon. Fields left undefined on update keep their value. */
-  save(input: CouponInput, id?: string): Coupon {
-    const cur = id ? this.get(id) : undefined;
+  async save(input: CouponInput, id?: string): Promise<Coupon> {
+    const cur = id ? await this.get(id) : undefined;
     const pick = <K extends keyof CouponInput>(k: K, fallback: CouponInput[K]): CouponInput[K] => (input[k] !== undefined ? input[k] : fallback);
     const code = normalizeCode(input.code);
     if (!COUPON_CODE.test(code)) throw bad('invalid_coupon_code', '券码只能用字母、数字、- 和 _，3–32 位');
@@ -146,7 +146,7 @@ export class CouponService {
     const startsAt = pick('startsAt', cur?.startsAt ?? null) ?? null;
     const expiresAt = pick('expiresAt', cur?.expiresAt ?? null) ?? null;
     if (startsAt && expiresAt && startsAt >= expiresAt) throw bad('invalid_coupon', '结束时间要晚于开始时间');
-    const other = this.db.prepare('SELECT id FROM coupons WHERE code = ?').get(code) as { id: string } | undefined;
+    const other = await this.db.prepare('SELECT id FROM coupons WHERE code = ?').get(code) as { id: string } | undefined;
     if (other && other.id !== id) throw conflict('coupon_exists', `券码 ${code} 已存在`);
     const now = nowIso();
     const values = [
@@ -157,7 +157,7 @@ export class CouponService {
       pick('referrerId', cur?.referrerId ?? null) ?? null, (pick('note', cur?.note ?? null) as string | null)?.trim() || null,
     ];
     if (cur) {
-      this.db
+      await this.db
         .prepare(
           `UPDATE coupons SET code = ?, name = ?, discount_type = ?, amount = ?, percent_bps = ?, currency = ?, product_id = ?, max_uses = ?,
              per_user_limit = ?, starts_at = ?, expires_at = ?, enabled = ?, referrer_id = ?, note = ?, updated_at = ? WHERE id = ?`,
@@ -166,7 +166,7 @@ export class CouponService {
       return this.get(cur.id);
     }
     const newId = randomUUID();
-    this.db
+    await this.db
       .prepare(
         `INSERT INTO coupons (code, name, discount_type, amount, percent_bps, currency, product_id, max_uses, per_user_limit, starts_at,
            expires_at, enabled, referrer_id, note, created_at, updated_at, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -175,9 +175,9 @@ export class CouponService {
     return this.get(newId);
   }
 
-  setEnabled(id: string, enabled: boolean): Coupon {
-    this.get(id);
-    this.db.prepare('UPDATE coupons SET enabled = ?, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, nowIso(), id);
+  async setEnabled(id: string, enabled: boolean): Promise<Coupon> {
+    await this.get(id);
+    await this.db.prepare('UPDATE coupons SET enabled = ?, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, nowIso(), id);
     return this.get(id);
   }
 
@@ -185,8 +185,8 @@ export class CouponService {
    * Check a code for one card and work out the discount on its issue fee. Throws a user-facing 400
    * when the coupon does not apply. A coupon still applies when the fee is 0 (it may bind a referrer).
    */
-  quote(userId: string, code: string, ctx: { currency: string; productId: string | null; fee: number }): CouponQuote {
-    const c = this.findByCode(code);
+  async quote(userId: string, code: string, ctx: { currency: string; productId: string | null; fee: number }): Promise<CouponQuote> {
+    const c = await this.findByCode(code);
     if (!c) throw bad('coupon_not_found', '券码无效');
     if (!c.enabled) throw bad('coupon_disabled', '这张券已停用');
     const now = nowIso();
@@ -195,7 +195,7 @@ export class CouponService {
     if (c.currency && c.currency !== ctx.currency.toUpperCase()) throw bad('coupon_currency', `这张券只能用于 ${c.currency} 卡`);
     if (c.productId && c.productId !== ctx.productId) throw bad('coupon_product', '这张券不能用于这个卡产品');
     if (c.maxUses > 0 && c.used >= c.maxUses) throw bad('coupon_used_up', '这张券已经被领完了');
-    if (c.perUserLimit > 0 && this.usedBy(c.id, userId) >= c.perUserLimit) {
+    if (c.perUserLimit > 0 && await this.usedBy(c.id, userId) >= c.perUserLimit) {
       throw bad('coupon_user_limit', c.perUserLimit === 1 ? '你已经用过这张券了' : `每人最多使用 ${c.perUserLimit} 次`);
     }
     const discount =
@@ -206,31 +206,31 @@ export class CouponService {
   }
 
   /** Record the use for a card. MUST run inside the issuing transaction, after quote() (limits re-checked). */
-  redeem(userId: string, cardId: string, currency: string, q: CouponQuote): void {
-    const fresh = this.get(q.coupon.id);
+  async redeem(userId: string, cardId: string, currency: string, q: CouponQuote): Promise<void> {
+    const fresh = await this.get(q.coupon.id);
     if (fresh.maxUses > 0 && fresh.used >= fresh.maxUses) throw bad('coupon_used_up', '这张券已经被领完了');
-    if (fresh.perUserLimit > 0 && this.usedBy(fresh.id, userId) >= fresh.perUserLimit) throw bad('coupon_user_limit', '你已经用过这张券了');
-    this.db
+    if (fresh.perUserLimit > 0 && await this.usedBy(fresh.id, userId) >= fresh.perUserLimit) throw bad('coupon_user_limit', '你已经用过这张券了');
+    await this.db
       .prepare('INSERT INTO coupon_redemptions (id, coupon_id, user_id, card_id, currency, fee_before, discount, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(randomUUID(), fresh.id, userId, cardId, currency, q.feeBefore, q.discount, nowIso());
   }
 
   /** The card failed to issue: give the use back. */
-  release(cardId: string): void {
-    this.db.prepare('UPDATE coupon_redemptions SET released_at = ? WHERE card_id = ? AND released_at IS NULL').run(nowIso(), cardId);
+  async release(cardId: string): Promise<void> {
+    await this.db.prepare('UPDATE coupon_redemptions SET released_at = ? WHERE card_id = ? AND released_at IS NULL').run(nowIso(), cardId);
   }
 
   redemptions(couponId: string, limit = 100) {
     return this.db
       .prepare(
-        `SELECT r.id, r.user_id AS userId, u.email AS userEmail, r.card_id AS cardId, r.currency, r.fee_before AS feeBefore, r.discount,
-                r.released_at AS releasedAt, r.created_at AS createdAt
+        `SELECT r.id, r.user_id AS "userId", u.email AS "userEmail", r.card_id AS "cardId", r.currency, r.fee_before AS "feeBefore", r.discount,
+                r.released_at AS "releasedAt", r.created_at AS "createdAt"
          FROM coupon_redemptions r JOIN users u ON u.id = r.user_id WHERE r.coupon_id = ? ORDER BY r.created_at DESC LIMIT ?`,
       )
       .all(couponId, limit);
   }
 
-  private usedBy(couponId: string, userId: string): number {
-    return Number((this.db.prepare('SELECT COUNT(*) AS n FROM coupon_redemptions WHERE coupon_id = ? AND user_id = ? AND released_at IS NULL').get(couponId, userId) as { n: number }).n);
+  private async usedBy(couponId: string, userId: string): Promise<number> {
+    return Number((await this.db.prepare('SELECT COUNT(*) AS n FROM coupon_redemptions WHERE coupon_id = ? AND user_id = ? AND released_at IS NULL').get(couponId, userId) as { n: number }).n);
   }
 }

@@ -26,18 +26,18 @@ export class AdminService {
     this.wallet = wallet;
   }
 
-  audit(adminId: string, action: string, target: { type?: string; id?: string } = {}, detail: unknown = null, ip: string | null = null): void {
-    this.db
+  async audit(adminId: string, action: string, target: { type?: string; id?: string } = {}, detail: unknown = null, ip: string | null = null): Promise<void> {
+    await this.db
       .prepare('INSERT INTO admin_audit (id, admin_id, action, target_type, target_id, detail_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(randomUUID(), adminId, action, target.type ?? null, target.id ?? null, detail === null ? null : JSON.stringify(detail), ip, nowIso());
   }
 
-  auditLog(limit = 100, offset = 0): { items: AuditEntry[]; total: number } {
-    const total = Number((this.db.prepare('SELECT COUNT(*) AS n FROM admin_audit').get() as { n: number }).n);
-    const rows = this.db
+  async auditLog(limit = 100, offset = 0): Promise<{ items: AuditEntry[]; total: number }> {
+    const total = Number((await this.db.prepare('SELECT COUNT(*) AS n FROM admin_audit').get() as { n: number }).n);
+    const rows = await this.db
       .prepare(
         `SELECT a.*, u.email AS admin_email FROM admin_audit a LEFT JOIN users u ON u.id = a.admin_id
-         ORDER BY a.created_at DESC, a.rowid DESC LIMIT ? OFFSET ?`,
+         ORDER BY a.created_at DESC, a.seq DESC LIMIT ? OFFSET ?`,
       )
       .all(limit, offset) as Array<Record<string, string | null>>;
     return {
@@ -54,9 +54,9 @@ export class AdminService {
   adjustBalance(adminId: string, userId: string, currency: string, amount: number, reason: string, ip: string | null) {
     if (!Number.isSafeInteger(amount) || amount === 0) throw new AppError(400, 'invalid_amount', '调整金额必须为非零整数');
     const cur = currency.toUpperCase();
-    return transaction(this.db, () => {
-      this.wallet.apply({ userId, currency: cur, type: 'ADJUSTMENT', availableDelta: amount, reference: `adj:${randomUUID()}`, note: reason });
-      this.audit(adminId, 'wallet.adjust', { type: 'user', id: userId }, { currency: cur, amount, reason }, ip);
+    return transaction(this.db, async () => {
+      await this.wallet.apply({ userId, currency: cur, type: 'ADJUSTMENT', availableDelta: amount, reference: `adj:${randomUUID()}`, note: reason });
+      await this.audit(adminId, 'wallet.adjust', { type: 'user', id: userId }, { currency: cur, amount, reason }, ip);
       return this.wallet.balance(userId, cur);
     });
   }

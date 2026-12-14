@@ -111,8 +111,8 @@ export class KycService {
     this.box = box;
   }
 
-  submit(userId: string, identity: KycIdentity, documents: KycDocumentInput[]): KycSubmission {
-    const latest = this.latest(userId);
+  async submit(userId: string, identity: KycIdentity, documents: KycDocumentInput[]): Promise<KycSubmission> {
+    const latest = await this.latest(userId);
     if (latest?.status === 'PENDING') throw conflict('kyc_pending', '实名资料正在审核中，请耐心等待');
     if (latest?.status === 'APPROVED') throw conflict('already_verified', '已完成实名认证');
 
@@ -133,9 +133,9 @@ export class KycService {
     const now = nowIso();
     const id = randomUUID();
     const fullName = [identity.name.firstName, identity.name.middleName, identity.name.lastName].filter(Boolean).join(' ');
-    this.db.exec('BEGIN');
+    await this.db.exec('BEGIN');
     try {
-      this.db
+      await this.db
         .prepare(
           `INSERT INTO kyc_submissions (id, user_id, status, full_name, id_type, country, identity_sealed, created_at, updated_at)
            VALUES (?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)`,
@@ -145,29 +145,29 @@ export class KycService {
         'INSERT INTO kyc_documents (id, submission_id, kind, mime, size, sha256, data_sealed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       );
       for (const f of files) {
-        ins.run(randomUUID(), id, f.kind, f.mime, f.data.length, createHash('sha256').update(f.data).digest('hex'), this.box.sealBytes(f.data), now);
+        await ins.run(randomUUID(), id, f.kind, f.mime, f.data.length, createHash('sha256').update(f.data).digest('hex'), this.box.sealBytes(f.data), now);
       }
-      this.db.exec('COMMIT');
+      await this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      await this.db.exec('ROLLBACK');
       throw err;
     }
     return this.get(id);
   }
 
-  get(id: string): KycSubmission {
-    const row = this.db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id) as Row | undefined;
+  async get(id: string): Promise<KycSubmission> {
+    const row = await this.db.prepare('SELECT * FROM kyc_submissions WHERE id = ?').get(id) as Row | undefined;
     if (!row) throw notFound('KYC submission');
     return toSubmission(row);
   }
 
-  latest(userId: string): KycSubmission | null {
-    const row = this.db.prepare('SELECT * FROM kyc_submissions WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(userId) as Row | undefined;
+  async latest(userId: string): Promise<KycSubmission | null> {
+    const row = await this.db.prepare('SELECT * FROM kyc_submissions WHERE user_id = ? ORDER BY created_at DESC, seq DESC LIMIT 1').get(userId) as Row | undefined;
     return row ? toSubmission(row) : null;
   }
 
-  state(userId: string): KycState {
-    const s = this.latest(userId);
+  async state(userId: string): Promise<KycState> {
+    const s = await this.latest(userId);
     return {
       status: s?.status ?? 'NONE',
       submittedAt: s?.createdAt ?? null,
@@ -178,85 +178,85 @@ export class KycService {
   }
 
   /** The approved identity to send upstream, or null when the user is not verified. */
-  approvedIdentity(userId: string): KycIdentity | null {
-    const row = this.db
+  async approvedIdentity(userId: string): Promise<KycIdentity | null> {
+    const row = await this.db
       .prepare(`SELECT identity_sealed FROM kyc_submissions WHERE user_id = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC LIMIT 1`)
       .get(userId) as { identity_sealed: string } | undefined;
     return row ? (JSON.parse(this.box.open(row.identity_sealed)) as KycIdentity) : null;
   }
 
   /** Full identity, for reviewers only. */
-  identity(id: string): KycIdentity {
-    const row = this.db.prepare('SELECT identity_sealed FROM kyc_submissions WHERE id = ?').get(id) as { identity_sealed: string } | undefined;
+  async identity(id: string): Promise<KycIdentity> {
+    const row = await this.db.prepare('SELECT identity_sealed FROM kyc_submissions WHERE id = ?').get(id) as { identity_sealed: string } | undefined;
     if (!row) throw notFound('KYC submission');
     return JSON.parse(this.box.open(row.identity_sealed)) as KycIdentity;
   }
 
-  documents(submissionId: string): KycDocumentMeta[] {
+  async documents(submissionId: string): Promise<KycDocumentMeta[]> {
     return (
-      this.db
-        .prepare('SELECT id, kind, mime, size, created_at FROM kyc_documents WHERE submission_id = ? ORDER BY created_at, rowid')
+      await this.db
+        .prepare('SELECT id, kind, mime, size, created_at FROM kyc_documents WHERE submission_id = ? ORDER BY created_at, seq')
         .all(submissionId) as unknown as { id: string; kind: KycDocKind; mime: string; size: number; created_at: string }[]
     ).map((r) => ({ id: r.id, kind: r.kind, mime: r.mime, size: r.size, createdAt: r.created_at }));
   }
 
-  document(submissionId: string, docId: string): { mime: string; data: Buffer; kind: KycDocKind } {
-    const row = this.db
+  async document(submissionId: string, docId: string): Promise<{ mime: string; data: Buffer; kind: KycDocKind }> {
+    const row = await this.db
       .prepare('SELECT kind, mime, data_sealed FROM kyc_documents WHERE id = ? AND submission_id = ?')
       .get(docId, submissionId) as { kind: KycDocKind; mime: string; data_sealed: Uint8Array } | undefined;
     if (!row) throw notFound('KYC document');
     return { kind: row.kind, mime: row.mime, data: this.box.openBytes(row.data_sealed) };
   }
 
-  list(opts: { status?: string; q?: string; limit: number; offset: number }): { items: (KycSubmission & { userEmail: string })[]; total: number } {
+  async list(opts: { status?: string; q?: string; limit: number; offset: number }): Promise<{ items: (KycSubmission & { userEmail: string })[]; total: number }> {
     const where: string[] = [];
     const args: string[] = [];
     if (opts.status) { where.push('k.status = ?'); args.push(opts.status); }
-    if (opts.q) { where.push('(u.email LIKE ? OR k.full_name LIKE ?)'); args.push(`%${opts.q}%`, `%${opts.q}%`); }
+    if (opts.q) { where.push('(u.email ILIKE ? OR k.full_name ILIKE ?)'); args.push(`%${opts.q}%`, `%${opts.q}%`); }
     const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM kyc_submissions k JOIN users u ON u.id = k.user_id ${w}`).get(...args) as { n: number }).n);
-    const rows = this.db
+    const total = Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM kyc_submissions k JOIN users u ON u.id = k.user_id ${w}`).get(...args) as { n: number }).n);
+    const rows = await this.db
       .prepare(`SELECT k.*, u.email AS user_email FROM kyc_submissions k JOIN users u ON u.id = k.user_id ${w} ORDER BY k.created_at DESC LIMIT ? OFFSET ?`)
       .all(...args, opts.limit, opts.offset) as unknown as (Row & { user_email: string })[];
     return { items: rows.map((r) => ({ ...toSubmission(r), userEmail: r.user_email })), total };
   }
 
-  listByUser(userId: string): KycSubmission[] {
-    return (this.db.prepare('SELECT * FROM kyc_submissions WHERE user_id = ? ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toSubmission);
+  async listByUser(userId: string): Promise<KycSubmission[]> {
+    return (await this.db.prepare('SELECT * FROM kyc_submissions WHERE user_id = ? ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toSubmission);
   }
 
-  countPending(): number {
-    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM kyc_submissions WHERE status = 'PENDING'`).get() as { n: number }).n);
+  async countPending(): Promise<number> {
+    return Number((await this.db.prepare(`SELECT COUNT(*) AS n FROM kyc_submissions WHERE status = 'PENDING'`).get() as { n: number }).n);
   }
 
-  approve(id: string, adminId: string): KycSubmission {
+  approve(id: string, adminId: string): Promise<KycSubmission> {
     return this.review(id, adminId, 'APPROVED', null);
   }
 
-  reject(id: string, adminId: string, reason: string): KycSubmission {
+  reject(id: string, adminId: string, reason: string): Promise<KycSubmission> {
     return this.review(id, adminId, 'REJECTED', reason);
   }
 
   /** Withdraw an approval so the user can submit corrected data; the reason is shown to them. */
-  revoke(id: string, adminId: string, reason: string): KycSubmission {
+  async revoke(id: string, adminId: string, reason: string): Promise<KycSubmission> {
     const now = nowIso();
-    const res = this.db
+    const res = await this.db
       .prepare(`UPDATE kyc_submissions SET status = 'REVOKED', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ? AND status = 'APPROVED'`)
       .run(reason, adminId, now, now, id);
     if (Number(res.changes) === 0) {
-      this.get(id);
+      await this.get(id);
       throw conflict('kyc_not_approved', '只能撤销已通过的实名');
     }
     return this.get(id);
   }
 
-  private review(id: string, adminId: string, status: KycStatus, reason: string | null): KycSubmission {
+  private async review(id: string, adminId: string, status: KycStatus, reason: string | null): Promise<KycSubmission> {
     const now = nowIso();
-    const res = this.db
+    const res = await this.db
       .prepare(`UPDATE kyc_submissions SET status = ?, reject_reason = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'`)
       .run(status, reason, adminId, now, now, id);
     if (Number(res.changes) === 0) {
-      this.get(id); // 404 when missing
+      await this.get(id); // 404 when missing
       throw conflict('kyc_not_pending', '该申请已审核过');
     }
     return this.get(id);

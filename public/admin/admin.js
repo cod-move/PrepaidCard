@@ -1397,7 +1397,7 @@ async function settingsPage(root, _p, stale) {
       document.title = document.title.replace(/^[^·]*?(?=\s·\s|$)/, site.name);
       $('link[rel="icon"]')?.setAttribute('href', r.branding.iconUrl);
       brand = brandHtml(icons.settings, ' 管理后台');
-      for (const el of $('.brand')) el.outerHTML = String(brand);
+      for (const el of $$('.brand')) el.outerHTML = String(brand);
       rerender();
     }).catch((ex) => toast(ex.message, 'error'));
   });

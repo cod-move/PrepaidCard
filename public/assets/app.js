@@ -562,12 +562,15 @@ async function profilePage(root, _p, stale) {
         ${u.emailVerified ? '' : html`<div class="row wrap mt">${me.features.devTools ? html`<button class="btn sm" data-outbox>${raw(icons.mail)}查看邮件</button>` : ''}<button class="btn sm" data-resend>重新发送验证邮件</button></div>`}
       </div>
       <div class="panel panel-pad">
-        <div class="row between"><h2>安全</h2>${u.totpEnabled ? pill(['验证器已开启', 'ok']) : pill(['邮箱验证码', 'info'])}</div>
+        <div class="row between"><h2>安全</h2>${u.totpEnabled ? pill(['验证器已开启', 'ok']) : u.securityPasswordEnabled ? pill(['二次密码已设置', 'ok']) : pill(['邮箱验证码', 'info'])}</div>
         <p class="muted small">查看完整卡号、CVV 等敏感操作前需要二次验证，验证后 5 分钟内有效。</p>
         <div class="list sec-list">
           <div class="list-item"><div class="ico">${raw(icons.key)}</div>
             <div class="grow"><div class="title">身份验证器（TOTP）</div><div class="sub">${u.totpEnabled ? '已绑定，二次验证使用动态码' : '使用 Google Authenticator 等 App 生成动态码，比邮件更安全'}</div></div>
             ${u.totpEnabled ? html`<button class="btn sm danger" data-totp-off>关闭</button>` : html`<button class="btn sm primary" data-totp-on>开启</button>`}</div>
+          <div class="list-item"><div class="ico">${raw(icons.shield)}</div>
+            <div class="grow"><div class="title">二次密码</div><div class="sub">${u.securityPasswordEnabled ? '已设置，二次验证时可直接输入，不用等邮件' : '单独设置一个验证密码（不同于登录密码），二次验证时直接输入，不用等邮件'}</div></div>
+            <div class="row">${u.securityPasswordEnabled ? html`<button class="btn sm" data-spw-set>修改</button><button class="btn sm danger" data-spw-off>关闭</button>` : html`<button class="btn sm primary" data-spw-set>设置</button>`}</div></div>
           <div class="list-item"><div class="ico">${raw(icons.lock)}</div>
             <div class="grow"><div class="title">登录密码</div><div class="sub">忘记密码可通过邮箱重置，重置后所有设备会退出登录</div></div>
             <a class="btn sm" href="#/forgot" data-reset-pw>重置</a></div>
@@ -584,6 +587,12 @@ async function profilePage(root, _p, stale) {
           ${pricing.products.filter((p) => p.fxOwn).map((p) => html`<div><dt>换汇费 · ${p.name}</dt><dd>${p.fxBps ? bps(p.fxBps) : '免费'}</dd></div>`)}
         </dl>
       </div>
+      ${me.referral ? html`<div class="panel panel-pad">
+        <div class="row between"><h2>我的推广</h2>${me.referral.commissionBps !== null ? pill([`佣金比例 ${bps(me.referral.commissionBps)}`, 'ok']) : ''}</div>
+        <p class="muted small">用户用你的开卡券开卡后成为你的下级。下级支付的开卡费、充值手续费、换汇费，按你的佣金比例实时返到你的钱包。</p>
+        <dl class="kv"><div><dt>下级</dt><dd>${me.referral.referrals} 人</dd></div>
+          <div><dt>累计佣金</dt><dd>${me.referral.earned.length ? me.referral.earned.map((e) => money(e.amount, e.currency)).join('、') : '—'}</dd></div></dl>
+        <button class="btn" data-referrals>${raw(icons.gift)}推广券与明细</button></div>` : ''}
       ${u.role === 'admin' ? html`<a class="btn block lg" href="/admin/">${raw(icons.settings)}进入管理后台</a>` : ''}
       <div class="panel panel-pad">
         <div class="row between"><h2>实名认证</h2>${pill(realNameState(me.kyc))}</div>
@@ -607,6 +616,8 @@ async function profilePage(root, _p, stale) {
     </div>`);
   bindKyc(root);
   $('[data-deposit]', root)?.addEventListener('click', openDepositSheet);
+  const refBtn = $('[data-referrals]', root);
+  refBtn?.addEventListener('click', () => withBusy(refBtn, openReferralsSheet));
   $('[data-logout2]', root).addEventListener('click', logout);
   $('[data-reset-pw]', root)?.addEventListener('click', async (e) => {
     e.preventDefault();
@@ -621,6 +632,17 @@ async function profilePage(root, _p, stale) {
     const setup = await withStepUp(() => api('POST', '/2fa/totp/setup'), '开启验证器前需要先验证身份');
     if (setup) openTotpSheet(setup);
   }));
+  const spw = $('[data-spw-set]', root);
+  spw?.addEventListener('click', () => openSecurityPasswordSheet(u.securityPasswordEnabled));
+  const spwOff = $('[data-spw-off]', root);
+  spwOff?.addEventListener('click', async () => {
+    const ok = await confirmSheet({ title: '关闭二次密码', message: u.totpEnabled ? '关闭后二次验证使用身份验证器或邮箱验证码。' : '关闭后二次验证将改用邮箱验证码。', confirmLabel: '确认关闭', danger: true });
+    if (!ok) return;
+    try {
+      const r = await withStepUp(() => api('POST', '/2fa/security-password/remove'), '关闭二次密码前需要验证身份');
+      if (r) { toast('已关闭二次密码', 'success'); rerender(); }
+    } catch (ex) { toast(ex.message, 'error'); }
+  });
   const off = $('[data-totp-off]', root);
   off?.addEventListener('click', async () => {
     const ok = await confirmSheet({ title: '关闭身份验证器', message: '关闭后二次验证将改用邮箱验证码。', confirmLabel: '确认关闭', danger: true });
@@ -630,6 +652,54 @@ async function profilePage(root, _p, stale) {
       if (r) { toast('已关闭身份验证器', 'success'); rerender(); }
     } catch (ex) { toast(ex.message, 'error'); }
   });
+}
+
+/** Set or change the second password. Saving needs a fresh step-up (asked for when the save is refused). */
+function openSecurityPasswordSheet(changing) {
+  openSheet({
+    title: changing ? '修改二次密码' : '设置二次密码',
+    submitLabel: '保存',
+    body: html`<div class="form">
+      <p class="small muted">二次密码用于查看卡号、调整资金等敏感操作前的身份验证，至少 6 位，不能和登录密码相同，也不要用 123456、111111 这类简单数字。</p>
+      <label class="field"><span>二次密码</span><input class="input" type="password" name="pw" autocomplete="new-password" maxlength="64"></label>
+      <label class="field"><span>再次输入</span><input class="input" type="password" name="pw2" autocomplete="new-password" maxlength="64"></label>
+    </div>`,
+    async onSubmit(form) {
+      const pw = form.pw.value;
+      if (pw.length < 6) throw new Error('二次密码至少 6 位');
+      if (pw !== form.pw2.value) throw new Error('两次输入不一致');
+      const r = await withStepUp(() => api('POST', '/2fa/security-password', { password: pw }), changing ? '修改二次密码前需要验证身份' : '设置二次密码前需要验证身份');
+      if (!r) throw new Error('需要先完成身份验证');
+      toast(changing ? '二次密码已修改' : '二次密码已设置，以后二次验证可直接输入', 'success');
+      rerender();
+    },
+  });
+}
+
+const COMMISSION_KIND = { issue: '开卡费', deposit: '充值手续费', fx: '换汇费' };
+const couponOffer = (c) => (c.discountType === 'FREE' ? '免开卡费' : c.discountType === 'FIXED' ? `开卡费减 ${money(c.amount, c.currency)}` : `开卡费减 ${bps(c.percentBps)}`);
+
+async function openReferralsSheet() {
+  const r = await api('GET', '/referrals');
+  const dlg = openSheet({
+    title: '我的推广',
+    body: html`<div class="stack">
+      <h3 class="form-section">我的推广券</h3>
+      ${r.coupons.length ? html`<div class="list">${r.coupons.map((c) => html`<div class="list-item"><div class="grow"><div class="title mono">${c.code}</div>
+          <div class="sub">${c.name} · ${couponOffer(c)}${c.maxUses ? ` · 已用 ${c.used} / ${c.maxUses}` : ` · 已用 ${c.used}`}${c.expiresAt ? ` · ${fmtDate(c.expiresAt, false)} 截止` : ''}</div></div>
+          <button class="btn sm" data-copy-code="${c.code}">${raw(icons.copy)}复制</button></div>`)}</div>` : html`<p class="muted small">还没有分配给你的推广券，请联系客服。</p>`}
+      <h3 class="form-section">下级（${r.referrals} 人）</h3>
+      ${r.users.length ? html`<div class="list">${r.users.map((x) => html`<div class="list-item"><div class="grow"><div class="title">${x.email}</div><div class="sub">${fmtDate(x.referredAt)} 加入</div></div>
+          <b>${x.earned.length ? x.earned.map((e) => money(e.amount, e.currency)).join(' / ') : '—'}</b></div>`)}</div>` : html`<p class="muted small">暂无下级</p>`}
+      <h3 class="form-section">佣金明细</h3>
+      ${r.commissions.length ? html`<div class="list">${r.commissions.map((c) => html`<div class="list-item"><div class="grow"><div class="title">${c.userEmail} · ${COMMISSION_KIND[c.kind] ?? c.kind}${c.amount < 0 ? '退回' : ''}</div>
+          <div class="sub">${fmtDate(c.createdAt)} · 手续费 ${money(c.feeAmount, c.currency)} × ${bps(c.rateBps)}</div></div>
+          <b class="${c.amount > 0 ? 'pos' : 'bad-text'}">${c.amount > 0 ? '+' : ''}${money(c.amount, c.currency)}</b></div>`)}</div>` : html`<p class="muted small">暂无佣金</p>`}
+    </div>`,
+  });
+  dlg.querySelectorAll('[data-copy-code]').forEach((b) => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copyCode); toast('券码已复制', 'success', 1500); } catch { toast('复制失败', 'error'); }
+  }));
 }
 
 function openTotpSheet(setup) {
@@ -737,6 +807,7 @@ function openIssueSheet() {
   }
   const walletOk = state.me.features.walletCards;
   let pricing = null;
+  let coupon = null;
   openSheet({
     title: '申请虚拟卡',
     submitLabel: '立即开卡',
@@ -756,6 +827,9 @@ function openIssueSheet() {
       <label class="field"><span>单笔限额 <small class="muted" data-pertx-hint>（可选）</small></span><input class="input" name="perTx" inputmode="decimal" placeholder="不填则不限"></label>
       <label class="check" data-su><input type="checkbox" name="singleUse"> <span data-su-text>一次性卡（成功消费一次后失效）</span></label>
       <p class="small muted" data-range-hint hidden></p>
+      <div class="field"><span>开卡券 <small class="muted">（可选）</small></span>
+        <div class="row"><input class="input mono grow" name="coupon" maxlength="40" placeholder="输入券码" autocomplete="off"><button type="button" class="btn" data-coupon-apply>使用</button></div>
+        <p class="small" data-coupon-msg hidden></p></div>
       <div class="fee-box small" data-fees></div>
       <p class="small muted" data-avail></p>
       <p class="small muted" data-quota hidden></p>
@@ -790,9 +864,13 @@ function openIssueSheet() {
         hint.textContent = `${su.checked ? '一次性卡' : '普通卡'}额度：${[r.min ? `最低 ${money(r.min, cur)}` : '', r.max ? `最高 ${money(r.max, cur)}` : ''].filter(Boolean).join('，')}`;
         // Issue fee and card count depend on the card type.
         const fee = su.checked ? (product ? product.singleUseIssueFee : pricing.defaultSingleUseIssueFee) : (product ? product.issueFee : pricing.defaultIssueFee);
+        const off = coupon && !couponStale() ? coupon.discount : 0;
         $('[data-fees]', dlg).innerHTML = String(html`
-          <div class="row between"><span>${su.checked ? '一次性卡开卡费' : '开卡费'}</span><b>${fee ? money(fee, cur) : '免费'}</b></div>
-          <div class="row between"><span>外币消费换汇费</span><b>${fxBps ? bps(fxBps) : '免费'}${byCur.length ? html`<small class="muted">（${byCur.map(([k, v]) => `${k} ${bps(v)}`).join('，')}）</small>` : ''}</b></div>`);
+          <div class="row between"><span>${su.checked ? '一次性卡开卡费' : '开卡费'}</span><b>${off ? html`<s class="muted">${money(fee, cur)}</s> ` : ''}${fee - off ? money(fee - off, cur) : '免费'}</b></div>
+          ${off ? html`<div class="row between"><span>开卡券 ${coupon.code}</span><b class="pos">-${money(off, cur)}</b></div>` : ''}`);
+        $('[data-fees]', dlg).insertAdjacentHTML('beforeend', String(html`
+          <div class="row between"><span>外币消费换汇费</span><b>${fxBps ? bps(fxBps) : '免费'}${byCur.length ? html`<small class="muted">（${byCur.map(([k, v]) => `${k} ${bps(v)}`).join('，')}）</small>` : ''}</b></div>`));
+        if (coupon && couponStale() && !coupon.checking) { coupon.checking = true; applyCoupon(true); }
         const q = quota?.[su.checked ? 'singleUse' : 'regular'];
         const qEl = $('[data-quota]', dlg);
         qEl.hidden = !q?.max;
@@ -801,6 +879,34 @@ function openIssueSheet() {
           qEl.classList.toggle('bad-text', q.used >= q.max);
         }
       };
+      // Coupon: checked against the card as configured; re-checked when currency, product or type change.
+      const couponKey = () => [form.coupon.value.trim().toUpperCase(), form.currency.value, form.productId?.value ?? '', form.singleUse.checked ? 1 : 0].join('|');
+      const couponStale = () => coupon?.key !== couponKey();
+      const couponMsg = (text, tone) => {
+        const el = $('[data-coupon-msg]', dlg);
+        el.hidden = !text;
+        el.textContent = text ?? '';
+        el.className = `small ${tone === 'bad' ? 'bad-text' : 'muted'}`;
+      };
+      const applyCoupon = async (silent) => {
+        const code = form.coupon.value.trim();
+        if (!code) { coupon = null; couponMsg(''); return renderFees(); }
+        const key = couponKey();
+        try {
+          const qs = new URLSearchParams({ code, currency: form.currency.value, ...(form.productId?.value ? { productId: form.productId.value } : {}), singleUse: form.singleUse.checked ? '1' : '0' });
+          const r = await api('GET', `/coupons/check?${qs}`);
+          if (key !== couponKey()) return;
+          coupon = { ...r, key };
+          couponMsg(`${r.name}：${r.discount ? `开卡费减 ${money(r.discount, form.currency.value)}` : '已使用（当前开卡费无需抵扣）'}${r.expiresAt ? `，${fmtDate(r.expiresAt, false)} 前有效` : ''}`);
+        } catch (e) {
+          coupon = null;
+          couponMsg(silent ? `券码不适用于当前选择：${e.message}` : e.message, 'bad');
+        }
+        renderFees();
+      };
+      $('[data-coupon-apply]', dlg).addEventListener('click', () => applyCoupon(false));
+      form.coupon.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); applyCoupon(false); } });
+      form.coupon.addEventListener('input', () => { if (coupon) { coupon = null; couponMsg(''); renderFees(); } });
       const loadPricing = async () => {
         const cur = form.currency.value;
         pricing = await api('GET', `/pricing?currency=${cur}`).catch(() => null);
@@ -857,7 +963,9 @@ function openIssueSheet() {
       if (range?.max && cardAmount > range.max) throw new Error(`额度不能超过 ${money(range.max, currency)}`);
       // The wallet pays the issue fee, plus the card's balance for prefunded cards.
       const su = form.singleUse.checked;
-      const fee = (su ? (product ? product.singleUseIssueFee : pricing?.defaultSingleUseIssueFee) : (product ? product.issueFee : pricing?.defaultIssueFee)) ?? 0;
+      const couponCode = form.coupon.value.trim() || undefined;
+      if (couponCode && (!coupon || coupon.key !== [couponCode.toUpperCase(), currency, form.productId?.value ?? '', su ? 1 : 0].join('|'))) throw new Error('请先点「使用」确认开卡券，或清空券码');
+      const fee = ((su ? (product ? product.singleUseIssueFee : pricing?.defaultSingleUseIssueFee) : (product ? product.issueFee : pricing?.defaultIssueFee)) ?? 0) - (couponCode ? coupon.discount : 0);
       const need = (fundingMode === 'PREFUNDED' ? amount : 0) + fee;
       const shortfall = () => {
         insufficientFundsDialog({ currency, need, fee, cardAmount: fundingMode === 'PREFUNDED' ? amount : 0, onDeposit: () => dlg.close() });
@@ -868,7 +976,7 @@ function openIssueSheet() {
       try {
         card = await api('POST', '/cards', {
           idempotencyKey: crypto.randomUUID(), currency, fundingMode, amount, perTransactionLimit, productId: form.productId?.value || undefined,
-          singleUse: su || undefined, nickname: form.nickname.value.trim() || undefined,
+          singleUse: su || undefined, nickname: form.nickname.value.trim() || undefined, couponCode,
         });
       } catch (e) {
         if (e.code === 'kyc_required') { await loadMe(); throw kycBlock(); }

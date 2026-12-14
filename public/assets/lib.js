@@ -199,34 +199,57 @@ export function confirmSheet({ title, message, confirmLabel = '确定', danger =
  * Asks for an email code or authenticator code and elevates the session for 5 minutes.
  * Resolves true when verified, false when the user cancels.
  */
-export async function stepUp(reason = '为保障账户安全，请完成二次验证') {
-  const start = await api('POST', '/step-up/start');
+const STEP_UP_LABEL = { totp: '身份验证器', security_password: '二次密码', email: '邮箱验证码' };
+
+/**
+ * Step-up dialog. Uses the method the server picked (authenticator, then second password, then an email
+ * code) and lets the user switch to any other method they have. On the email code it suggests setting up
+ * one of the faster methods.
+ */
+export async function stepUp(reason = '为保障账户安全，请完成二次验证', preferred) {
+  const start = await api('POST', '/step-up/start', preferred ? { method: preferred } : {});
   if (start.method === 'password') return passwordStepUp(reason, start.reason);
+  const others = (start.methods ?? []).filter((m) => m !== start.method);
   return new Promise((resolve) => {
     let ok = false;
-    const totp = start.method === 'totp';
+    let next = null;
+    const kind = start.method;
+    const codeField = html`<label class="field"><span>验证码</span>
+      <input class="input otp" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="••••••" autofocus></label>`;
+    const fields = {
+      totp: html`<p class="muted small">请输入身份验证器 App 中显示的 6 位动态码。</p>${codeField}`,
+      security_password: html`<label class="field"><span>二次密码</span><input class="input" type="password" name="securityPassword" autocomplete="off" autofocus></label>`,
+      email: html`<p class="muted small">验证码已发送至 <b>${start.destination}</b>，10 分钟内有效。</p>${codeField}
+        <div class="row between small"><span class="muted">没收到？</span><button type="button" class="btn ghost sm" data-resend>重新发送</button></div>
+        ${devMail() ? html`<button type="button" class="btn ghost sm" data-outbox>${raw(icons.mail)}查看本地邮件（演示）</button>` : ''}
+        ${others.length ? '' : html`<div class="banner info small">${raw(icons.key)}<div class="grow">每次都要等邮件？在 <a href="/#/profile" data-setup>我的 → 安全</a> 开启<b>身份验证器</b>或设置<b>二次密码</b>，以后验证时直接输入，不用再收邮件。</div></div>`}`,
+    };
     const dlg = openSheet({
       title: '安全验证',
       submitLabel: '验证',
       body: html`<div class="form">
         <div class="banner info small">${raw(icons.lock)}<div class="grow">${reason}</div></div>
-        <p class="muted small">${totp ? '请输入身份验证器 App 中显示的 6 位动态码。' : html`验证码已发送至 <b>${start.destination}</b>，10 分钟内有效。`}</p>
-        <label class="field"><span>验证码</span>
-          <input class="input otp" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="••••••" autofocus></label>
-        ${totp ? '' : html`<div class="row between small"><span class="muted">没收到？</span><button type="button" class="btn ghost sm" data-resend>重新发送</button></div>`}
-        ${!totp && devMail() ? html`<button type="button" class="btn ghost sm" data-outbox>${raw(icons.mail)}查看本地邮件（演示）</button>` : ''}
+        ${fields[kind]}
+        ${others.length ? html`<div class="row wrap small"><span class="muted">换一种方式：</span>${others.map((m) => html`<button type="button" class="btn ghost sm" data-switch="${m}">${STEP_UP_LABEL[m]}</button>`)}</div>` : ''}
       </div>`,
       async onSubmit(form) {
-        const code = form.code.value.replace(/\s/g, '');
-        if (!/^[0-9]{6}$/.test(code)) throw new Error('请输入 6 位验证码');
-        await api('POST', '/step-up/verify', { code });
+        if (kind === 'security_password') {
+          if (!form.securityPassword.value) throw new Error('请输入二次密码');
+          await api('POST', '/step-up/verify', { securityPassword: form.securityPassword.value });
+        } else {
+          const code = form.code.value.replace(/\s/g, '');
+          if (!/^[0-9]{6}$/.test(code)) throw new Error('请输入 6 位验证码');
+          await api('POST', '/step-up/verify', { code, method: kind });
+        }
         ok = true;
       },
     });
     const resend = dlg.querySelector('[data-resend]');
-    resend?.addEventListener('click', () => withBusy(resend, async () => { await api('POST', '/step-up/start'); toast('验证码已重新发送', 'success'); }));
+    resend?.addEventListener('click', () => withBusy(resend, async () => { await api('POST', '/step-up/start', { method: 'email' }); toast('验证码已重新发送', 'success'); }));
     dlg.querySelector('[data-outbox]')?.addEventListener('click', () => openOutbox());
-    dlg.addEventListener('close', () => resolve(ok));
+    dlg.querySelector('[data-setup]')?.addEventListener('click', () => dlg.close());
+    dlg.querySelectorAll('[data-switch]').forEach((b) => b.addEventListener('click', () => { next = b.dataset.switch; dlg.close(); }));
+    dlg.addEventListener('close', () => resolve(next ? stepUp(reason, next) : ok));
   });
 }
 
@@ -331,6 +354,7 @@ export const icons = {
   mail: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>'),
   key: svg('<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M15 8l2 2"/>'),
   users: svg('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c1-3.5 3.5-5.5 6.5-5.5s5.5 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.5c1.8.7 3 2.6 3.5 5.5"/>'),
+  gift: svg('<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M5 12v9h14v-9"/><path d="M12 8S10.5 3 8 3a2.5 2.5 0 0 0 0 5M12 8s1.5-5 4-5a2.5 2.5 0 0 1 0 5"/>'),
   tag: svg('<path d="M3 12V4h8l10 10-8 8Z"/><circle cx="7.5" cy="8.5" r="1.3"/>'),
   file: svg('<path d="M14 3H6v18h12V7Z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>'),
   settings: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>'),

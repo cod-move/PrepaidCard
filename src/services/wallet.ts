@@ -20,7 +20,13 @@ export type LedgerEntryType =
   | 'REFUND' //       WALLET: merchant credit / clearing reversal
   | 'FEE' //          platform fee (note = issue | deposit | fx)
   | 'FEE_REFUND' //   fee returned (e.g. card issuing failed)
-  | 'ADJUSTMENT'; //  manual admin correction (note = reason)
+  | 'ADJUSTMENT' //   manual admin correction (note = reason)
+  | 'COMMISSION'; //  referrer's share of a referred user's fee (< 0 when that fee was refunded)
+
+/** A FEE or FEE_REFUND entry just written (inside the caller's transaction). */
+export interface FeeEntry extends LedgerMutation {
+  entryId: string;
+}
 
 export interface Balance {
   currency: string;
@@ -68,6 +74,8 @@ const toBalance = (currency: string, r?: WalletRow): Balance => ({
 export class WalletService {
   private readonly db: Db;
   private readonly fees: FeeService | undefined;
+  /** Called after every FEE / FEE_REFUND entry, in the same transaction (referral commission). */
+  feeListener?: (entry: FeeEntry) => void;
 
   constructor(db: Db, fees?: FeeService) {
     this.db = db;
@@ -178,11 +186,20 @@ export class WalletService {
     this.db
       .prepare('UPDATE wallets SET available = available + ?, reserved = reserved + ?, held = held + ?, updated_at = ? WHERE user_id = ? AND currency = ?')
       .run(e.availableDelta, reservedDelta, heldDelta, now, e.userId, e.currency);
+    const entryId = randomUUID();
     this.db
       .prepare(
         `INSERT INTO ledger_entries (id, user_id, currency, type, available_delta, reserved_delta, held_delta, card_id, reference, note, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(randomUUID(), e.userId, e.currency, e.type, e.availableDelta, reservedDelta, heldDelta, e.cardId ?? null, e.reference ?? null, e.note ?? null, now);
+      .run(entryId, e.userId, e.currency, e.type, e.availableDelta, reservedDelta, heldDelta, e.cardId ?? null, e.reference ?? null, e.note ?? null, now);
+    if ((e.type === 'FEE' || e.type === 'FEE_REFUND') && this.feeListener) this.feeListener({ ...e, reservedDelta, heldDelta, entryId });
+  }
+
+  /** Commission paid out per currency (COMMISSION entries, net of claw-backs). */
+  commissionTotals(): Array<{ currency: string; amount: number }> {
+    return (this.db
+      .prepare(`SELECT currency, SUM(available_delta) AS amount FROM ledger_entries WHERE type = 'COMMISSION' GROUP BY currency ORDER BY currency`)
+      .all() as Array<{ currency: string; amount: number }>).map((r) => ({ currency: r.currency, amount: Number(r.amount) }));
   }
 }

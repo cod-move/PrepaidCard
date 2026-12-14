@@ -23,6 +23,8 @@ import { FeeService } from './services/fees.ts';
 import { Mailer } from './services/mailer.ts';
 import { TokenService } from './services/tokens.ts';
 import { CardService } from './services/cards.ts';
+import { CouponService } from './services/coupons.ts';
+import { ReferralService } from './services/referrals.ts';
 import { DevToolsService } from './services/devtools.ts';
 import { CardholderService } from './services/cardholders.ts';
 import { KycService } from './services/kyc.ts';
@@ -50,6 +52,8 @@ export interface Services {
   admin: AdminService;
   settings: SettingsService;
   deposits: DepositService;
+  coupons: CouponService;
+  referrals: ReferralService;
 }
 
 export interface ServiceOptions {
@@ -93,9 +97,14 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
   const wallet = new WalletService(db, fees);
   const kyc = new KycService(db, box);
   const cardholders = new CardholderService(db, providers, users, (userId) => kyc.approvedIdentity(userId));
+  const coupons = new CouponService(db);
+  // Registers itself on the wallet: every fee a referred user pays credits their referrer's commission.
+  const referrals = new ReferralService(db, wallet);
   const cards = new CardService(db, providers, cardholders, wallet, {
     logger,
     fees,
+    coupons,
+    referrals,
     maxCards: (userId, kind) => {
       const u = users.get(userId);
       const c = settings.get('cards');
@@ -125,7 +134,7 @@ export function buildServices(db: Db, providers: ProviderRegistry, logger?: Fast
   const depositCurrencies = () =>
     !settings.updatedAt('currencies') && settings.updatedAt('bepusdt') ? settings.get('bepusdt').currencies : settings.get('currencies').deposit;
   const deposits = new DepositService(db, wallet, { gateways, fees, currencies: depositCurrencies, publicBaseUrl: o.publicBaseUrl, appName: o.appName, logger });
-  return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits };
+  return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits, coupons, referrals };
 }
 
 export function buildApp(config: Config, providers = buildProviders(config)) {

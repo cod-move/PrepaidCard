@@ -169,7 +169,7 @@ describe('step-up before revealing card details', () => {
 
     const phone = client();
     await phone('POST', '/auth/login', { email, password: PW });
-    assert.deepEqual((await phone('POST', '/step-up/start')).json(), { method: 'totp' });
+    assert.deepEqual((await phone('POST', '/step-up/start')).json(), { method: 'totp', methods: ['totp', 'email'] });
     // The code just used for enrollment cannot be replayed.
     assert.equal((await phone('POST', '/step-up/verify', { code: totpAt(setup.secret, currentStep()) })).json().error.code, 'invalid_code');
     assert.equal((await phone('POST', '/step-up/verify', { code: totpAt(setup.secret, currentStep() + 1) })).statusCode, 200);
@@ -194,7 +194,7 @@ describe('step-up when email cannot be delivered', () => {
     const a = await admin();
     const smtp = { enabled: true, host: 'smtp.example.com', port: 465, secure: true, user: 'u', from: '' };
     assert.equal((await a.c('POST', '/admin/settings/smtp', smtp)).json().error.code, 'step_up_required');
-    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_unavailable' });
+    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_unavailable', methods: [] });
     assert.equal((await a.c('POST', '/step-up/verify', { password: 'wrong-pass1' })).json().error.code, 'invalid_password');
     assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).statusCode, 200);
     assert.equal((await a.c('POST', '/admin/settings/smtp', smtp)).statusCode, 200);
@@ -206,7 +206,7 @@ describe('step-up when email cannot be delivered', () => {
     services.settings.set('smtp', { enabled: true, host: '127.0.0.1', port: 1, secure: false, user: '', from: '' }, null);
     // SMTP is configured: the password is not accepted before a send has failed.
     assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
-    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_failed' });
+    assert.deepEqual((await a.c('POST', '/step-up/start')).json(), { method: 'password', reason: 'mail_failed', methods: ['email'] });
     assert.equal((await a.c('POST', '/step-up/verify', { password: PW })).statusCode, 200);
   });
 
@@ -214,7 +214,7 @@ describe('step-up when email cannot be delivered', () => {
     prodLike();
     const u = await register(false);
     services.db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run('x', u.id);
-    assert.deepEqual((await u.c('POST', '/step-up/start')).json(), { method: 'totp' });
+    assert.deepEqual((await u.c('POST', '/step-up/start')).json(), { method: 'totp', methods: ['totp'] });
     assert.equal((await u.c('POST', '/step-up/verify', { password: PW })).json().error.code, 'password_step_up_unavailable');
   });
 });

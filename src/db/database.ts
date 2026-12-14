@@ -372,6 +372,66 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE cards ADD COLUMN deleted_at TEXT;
   `,
+  // v13: second password (二次密码) for step-up verification, separate from the login password
+  `
+  ALTER TABLE users ADD COLUMN security_password_hash TEXT;
+  `,
+  // v14: card-issue coupons (promo codes), referrer (上级) binding through a coupon, and one-level
+  // commission: a share of every fee a referred user pays goes to their referrer's wallet.
+  `
+  CREATE TABLE coupons (
+    id               TEXT PRIMARY KEY,
+    code             TEXT NOT NULL UNIQUE,   -- upper case
+    name             TEXT NOT NULL,
+    discount_type    TEXT NOT NULL,          -- FREE | FIXED | PERCENT (of the issue fee)
+    amount           INTEGER NOT NULL DEFAULT 0,  -- FIXED: minor units of \`currency\`
+    percent_bps      INTEGER NOT NULL DEFAULT 0,  -- PERCENT: 10000 = 100%
+    currency         TEXT,                   -- FIXED: required; otherwise an optional restriction
+    product_id       TEXT,                   -- only this card product (NULL = any)
+    max_uses         INTEGER NOT NULL DEFAULT 0,  -- all users together; 0 = unlimited
+    per_user_limit   INTEGER NOT NULL DEFAULT 1,  -- 0 = unlimited
+    starts_at        TEXT,
+    expires_at       TEXT,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    referrer_id      TEXT,                   -- users bound to this referrer when they use the coupon
+    note             TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+  );
+  CREATE TABLE coupon_redemptions (
+    id           TEXT PRIMARY KEY,
+    coupon_id    TEXT NOT NULL REFERENCES coupons(id),
+    user_id      TEXT NOT NULL,
+    card_id      TEXT NOT NULL UNIQUE,
+    currency     TEXT NOT NULL,
+    fee_before   INTEGER NOT NULL,
+    discount     INTEGER NOT NULL,
+    released_at  TEXT,                       -- the card failed to issue: the use no longer counts
+    created_at   TEXT NOT NULL
+  );
+  CREATE INDEX idx_redemptions_coupon ON coupon_redemptions(coupon_id, user_id);
+  ALTER TABLE cards ADD COLUMN coupon_id TEXT;
+  ALTER TABLE users ADD COLUMN referrer_id TEXT;
+  ALTER TABLE users ADD COLUMN referred_at TEXT;
+  ALTER TABLE users ADD COLUMN referred_coupon_id TEXT;
+  ALTER TABLE users ADD COLUMN commission_bps INTEGER;   -- this user's share of their referrals' fees
+  CREATE INDEX idx_users_referrer ON users(referrer_id);
+  CREATE TABLE commissions (
+    id            TEXT PRIMARY KEY,
+    referrer_id   TEXT NOT NULL,
+    user_id       TEXT NOT NULL,             -- the referred user who paid (or got back) the fee
+    currency      TEXT NOT NULL,
+    kind          TEXT NOT NULL,             -- issue | deposit | fx
+    fee_entry_id  TEXT NOT NULL UNIQUE,      -- the FEE / FEE_REFUND ledger entry
+    fee_amount    INTEGER NOT NULL,          -- > 0 fee paid, < 0 fee refunded
+    rate_bps      INTEGER NOT NULL,
+    amount        INTEGER NOT NULL,          -- > 0 commission, < 0 clawed back
+    card_id       TEXT,
+    created_at    TEXT NOT NULL
+  );
+  CREATE INDEX idx_commissions_referrer ON commissions(referrer_id, created_at);
+  CREATE INDEX idx_commissions_user ON commissions(user_id, card_id);
+  `,
 ];
 
 export type Db = DatabaseSync;

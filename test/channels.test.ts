@@ -373,3 +373,40 @@ describe('deleting cards that failed to issue', () => {
     assert.match(JSON.parse(audit[0]!.detail_json).failureReason, /consumer card/);
   });
 });
+
+describe('second password (二次密码) for step-up', () => {
+  it('is set after a step-up, offered first, and the email code stays available', async () => {
+    const u = await user();
+    const mails = () => services.mailer.list({ to: u.email, limit: 100 }).filter((m) => m.purpose === 'step_up').length;
+    const start = await ok(u.c('POST', '/step-up/start'));
+    assert.deepEqual([start.method, start.methods], ['email', ['email']]);
+
+    assert.equal((await u.c('POST', '/2fa/security-password', { password: 'my-pin-2468' })).json().error.code, 'step_up_required');
+    const code = /([0-9]{6})/.exec(lastMail(u.email).bodyText!)![1];
+    await ok(u.c('POST', '/step-up/verify', { code }));
+    assert.equal((await u.c('POST', '/2fa/security-password', { password: '123456' })).json().error.code, 'weak_security_password');
+    assert.equal((await u.c('POST', '/2fa/security-password', { password: 'passw0rd!' })).json().error.code, 'same_as_login_password');
+    assert.equal((await ok(u.c('POST', '/2fa/security-password', { password: 'my-pin-2468' }))).user.securityPasswordEnabled, true);
+
+    // A new session: the second password comes first and no email is sent.
+    const c = client();
+    await ok(c('POST', '/auth/login', { email: u.email, password: 'passw0rd!' }));
+    const before = mails();
+    const s2 = await ok(c('POST', '/step-up/start'));
+    assert.deepEqual([s2.method, s2.methods], ['security_password', ['security_password', 'email']]);
+    assert.equal(mails(), before, 'no email for the second password');
+    assert.equal((await c('POST', '/step-up/verify', { securityPassword: 'wrong-pin-1357' })).json().error.code, 'invalid_security_password');
+    assert.equal((await c('POST', '/step-up/verify', { password: 'passw0rd!' })).json().error.code, 'password_step_up_unavailable');
+    await ok(c('POST', '/step-up/verify', { securityPassword: 'my-pin-2468' }));
+    assert.equal((await ok(c('GET', '/me'))).elevatedUntil !== null, true);
+
+    // Switching to the email code still works.
+    const c3 = client();
+    await ok(c3('POST', '/auth/login', { email: u.email, password: 'passw0rd!' }));
+    assert.equal((await ok(c3('POST', '/step-up/start', { method: 'email' }))).method, 'email');
+    const code3 = /([0-9]{6})/.exec(lastMail(u.email).bodyText!)![1];
+    await ok(c3('POST', '/step-up/verify', { code: code3, method: 'email' }));
+    assert.equal((await ok(c3('POST', '/2fa/security-password/remove'))).user.securityPasswordEnabled, false);
+    assert.deepEqual((await ok(c3('POST', '/step-up/start'))).methods, ['email']);
+  });
+});

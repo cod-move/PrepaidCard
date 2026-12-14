@@ -1,5 +1,6 @@
 // End-user authentication: email + password, sessions, email verification, password reset,
-// and step-up verification (TOTP if enrolled, otherwise a 6-digit email code) for sensitive actions.
+// and step-up verification for sensitive actions: an authenticator (TOTP), a second password (二次密码)
+// or a 6-digit email code; the user may switch between the ones available to them.
 
 import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import QRCode from 'qrcode';
@@ -43,6 +44,17 @@ export function validatePassword(pw: string): void {
   if (pw.length < 8) throw new AppError(400, 'weak_password', '密码至少 8 位');
   if (pw.length > 128) throw new AppError(400, 'weak_password', '密码过长');
   if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw new AppError(400, 'weak_password', '密码需同时包含字母和数字');
+}
+
+export type StepUpMethod = 'totp' | 'security_password' | 'email';
+
+/** Second password: 6–64 characters (a 6-digit PIN is fine), different from the login password. */
+export function validateSecurityPassword(pw: string): void {
+  if (pw.length < 6) throw new AppError(400, 'weak_security_password', '二次密码至少 6 位');
+  if (pw.length > 64) throw new AppError(400, 'weak_security_password', '二次密码过长');
+  if (/^(\d)\1+$/.test(pw) || '0123456789'.includes(pw) || '9876543210'.includes(pw)) {
+    throw new AppError(400, 'weak_security_password', '二次密码太简单，请不要使用连续或重复的数字');
+  }
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -215,14 +227,32 @@ export class AuthService {
    * could never get the code needed to save the SMTP settings in the first place.
    */
   passwordStepUp(user: User): PasswordStepUpReason | null {
-    if (user.totpEnabled) return null;
+    if (user.totpEnabled || user.securityPasswordEnabled) return null;
     if (!this.d.mailer.delivers && !this.d.devOutbox) return 'mail_unavailable';
     return (this.mailFailedUntil.get(user.id) ?? 0) > Date.now() ? 'mail_failed' : null;
   }
 
-  async startStepUp(user: User): Promise<{ method: 'totp' } | { method: 'email'; destination: string } | { method: 'password'; reason: PasswordStepUpReason }> {
-    if (user.totpEnabled) return { method: 'totp' };
-    if (!this.d.mailer.delivers && !this.d.devOutbox) return { method: 'password', reason: 'mail_unavailable' };
+  /**
+   * Starts step-up with the method the user asked for, else the most convenient one they have:
+   * authenticator, then second password, then an email code. `methods` lists all they may switch to.
+   */
+  async startStepUp(
+    user: User,
+    preferred?: StepUpMethod,
+  ): Promise<({ method: 'totp' | 'security_password' } | { method: 'email'; destination: string } | { method: 'password'; reason: PasswordStepUpReason }) & { methods: StepUpMethod[] }> {
+    const mail = this.d.mailer.delivers || Boolean(this.d.devOutbox);
+    const methods: StepUpMethod[] = [
+      ...(user.totpEnabled ? ['totp' as const] : []),
+      ...(user.securityPasswordEnabled ? ['security_password' as const] : []),
+      ...(mail ? ['email' as const] : []),
+    ];
+    const method = preferred && methods.includes(preferred) ? preferred : methods[0];
+    if (method === 'totp' || method === 'security_password') return { method, methods };
+    if (!mail) return { method: 'password', reason: 'mail_unavailable', methods };
+    return { ...(await this.sendStepUpCode(user)), methods };
+  }
+
+  private async sendStepUpCode(user: User): Promise<{ method: 'email'; destination: string } | { method: 'password'; reason: PasswordStepUpReason }> {
     this.d.limiter.hit(`stepup-send:${user.id}`, 5, 15 * MIN);
     const code = this.d.tokens.issueOtp(user.id, 'step_up', STEP_UP_CODE_TTL_MS);
     const status = await this.d.mailer.send({
@@ -249,11 +279,23 @@ export class AuthService {
     return this.elevate(sessionToken);
   }
 
-  /** Verifies the second factor and elevates the current session for STEP_UP_TTL_MS. */
-  verifyStepUp(user: User, sessionToken: string, code: string): { elevatedUntil: string } {
+  /** Step-up with the second password. */
+  async verifyStepUpSecurityPassword(user: User, sessionToken: string, password: string): Promise<{ elevatedUntil: string }> {
+    this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
+    const row = this.d.db.prepare('SELECT security_password_hash FROM users WHERE id = ?').get(user.id) as { security_password_hash: string | null } | undefined;
+    if (!row?.security_password_hash) throw new AppError(400, 'security_password_not_set', '尚未设置二次密码');
+    if (!(await verifyPassword(password, row.security_password_hash))) throw new AppError(400, 'invalid_security_password', '二次密码错误');
+    return this.elevate(sessionToken);
+  }
+
+  /**
+   * Verifies a 6-digit code and elevates the current session for STEP_UP_TTL_MS. The code is the
+   * authenticator's unless the user chose the email code (or has no authenticator).
+   */
+  verifyStepUp(user: User, sessionToken: string, code: string, method?: 'totp' | 'email'): { elevatedUntil: string } {
     this.d.limiter.hit(`stepup-verify:${user.id}`, 10, 15 * MIN);
     const clean = code.replace(/\s/g, '');
-    if (user.totpEnabled) {
+    if (user.totpEnabled && method !== 'email') {
       this.checkTotp(user.id, clean, 'totp_secret');
     } else {
       const r = this.d.tokens.verifyOtp(user.id, 'step_up', clean);
@@ -296,6 +338,25 @@ export class AuthService {
     this.checkTotp(user.id, code.replace(/\s/g, ''), 'totp_pending_secret');
     this.d.db.prepare('UPDATE users SET totp_secret = totp_pending_secret, totp_pending_secret = NULL WHERE id = ?').run(user.id);
     this.elevate(sessionToken);
+    return this.d.users.get(user.id);
+  }
+
+  // ---------------- second password ----------------
+
+  /** Set or change the second password. Caller must ensure the session is elevated. */
+  async setSecurityPassword(user: User, password: string): Promise<User> {
+    validateSecurityPassword(password);
+    const row = this.d.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string | null } | undefined;
+    if (row?.password_hash && (await verifyPassword(password, row.password_hash))) {
+      throw new AppError(400, 'same_as_login_password', '二次密码不能和登录密码相同');
+    }
+    this.d.db.prepare('UPDATE users SET security_password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
+    return this.d.users.get(user.id);
+  }
+
+  /** Caller must ensure the session is elevated. */
+  removeSecurityPassword(user: User): User {
+    this.d.db.prepare('UPDATE users SET security_password_hash = NULL WHERE id = ?').run(user.id);
     return this.d.users.get(user.id);
   }
 

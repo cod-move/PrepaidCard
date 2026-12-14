@@ -11,6 +11,7 @@ import { currency } from './routes.ts';
 import { amountRangeSchema, bepusdtSchema, epaySchema, EPAY_TYPES, cardLimitSchema, currencySettingsSchema, PLATFORM_CURRENCIES, smtpSchema } from '../services/settings.ts';
 import { CHANNEL_TYPES } from '../services/channels.ts';
 import { CARD_TYPES, FEE_KINDS, type CardProduct } from '../services/fees.ts';
+import { DISCOUNT_TYPES, type Coupon } from '../services/coupons.ts';
 
 const idParam = z.object({ id: z.uuid() });
 const page = z.object({
@@ -85,6 +86,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
       cards: s.cards.countByStatus(),
       wallets: s.wallet.totals(),
       feeRevenue: s.wallet.feeRevenue(),
+      commissionPaid: s.wallet.commissionTotals(),
       reviewCount: s.transactions.list({ review: true, limit: 1 }).total,
       kycPending: s.kyc.countPending(),
     };
@@ -105,7 +107,32 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
       cards: s.cards.listByUser(id),
       ledger: s.wallet.entries(id, 50),
       feeRules: s.fees.listRules({ userId: id }),
+      referral: s.referrals.info(id),
+      referrals: s.referrals.referralsOf(id, 100),
+      commissions: s.referrals.commissionsOf(id, 50),
     };
+  });
+  // Referral settings of a user: their commission rate as a referrer, and their own referrer.
+  app.post('/users/:id/referral', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const body = z.object({
+      commissionBps: z.number().int().min(0).max(10_000).nullable().optional(),
+      referrerEmail: z.string().trim().max(200).nullable().optional(),
+    }).parse(req.body);
+    const before = s.referrals.info(id);
+    if (body.commissionBps !== undefined) s.referrals.setCommissionRate(id, body.commissionBps);
+    if (body.referrerEmail !== undefined) {
+      const referrer = body.referrerEmail ? s.users.findByEmail(body.referrerEmail) : null;
+      if (body.referrerEmail && !referrer) throw new AppError(404, 'referrer_not_found', `找不到用户 ${body.referrerEmail}`);
+      s.referrals.setReferrer(id, referrer?.id ?? null);
+    }
+    const after = s.referrals.info(id);
+    audit(req, 'user.referral', { type: 'user', id }, {
+      before: { commissionBps: before.commissionBps, referrer: before.referrer?.email ?? null },
+      after: { commissionBps: after.commissionBps, referrer: after.referrer?.email ?? null },
+    });
+    return after;
   });
   app.post('/users/:id/adjust', async (req) => {
     elevated(req);
@@ -338,6 +365,63 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     if (fees) s.fees.setProductFees(p.id, fees);
     return productView(p);
   };
+  // ---------- coupons ----------
+  const couponView = (c: Coupon) => ({
+    ...c,
+    referrerEmail: c.referrerId ? (s.db.prepare('SELECT email FROM users WHERE id = ?').get(c.referrerId) as { email: string } | undefined)?.email ?? null : null,
+    productName: c.productId ? (s.fees.listProducts().find((p) => p.id === c.productId)?.name ?? null) : null,
+  });
+  const couponBody = z.object({
+    code: z.string().trim().min(1, '请填写券码').max(32),
+    name: z.string().trim().min(1, '请填写名称').max(60),
+    discountType: z.enum(DISCOUNT_TYPES),
+    amount: z.number().int().min(0).max(100_000_000).optional(),
+    percentBps: z.number().int().min(0).max(10_000).optional(),
+    currency: currency.nullable().optional(),
+    productId: z.uuid().nullable().optional(),
+    maxUses: z.number().int().min(0).max(10_000_000).optional(),
+    perUserLimit: z.number().int().min(0).max(1000).optional(),
+    startsAt: z.iso.datetime().nullable().optional(),
+    expiresAt: z.iso.datetime().nullable().optional(),
+    enabled: z.boolean().optional(),
+    referrerEmail: z.string().trim().max(200).nullable().optional(),
+    note: z.string().trim().max(200).nullable().optional(),
+  });
+  const saveCoupon = (req: FastifyRequest, id?: string) => {
+    const { referrerEmail, ...body } = couponBody.parse(req.body);
+    let referrerId: string | null | undefined;
+    if (referrerEmail !== undefined) {
+      const u = referrerEmail ? s.users.findByEmail(referrerEmail) : null;
+      if (referrerEmail && !u) throw new AppError(404, 'referrer_not_found', `找不到分佣者 ${referrerEmail}`);
+      referrerId = u?.id ?? null;
+    }
+    if (body.productId) s.fees.getProduct(body.productId);
+    return s.coupons.save({ ...body, ...(referrerId !== undefined ? { referrerId } : {}) }, id);
+  };
+  app.get('/coupons', async () => ({ items: s.coupons.list().map(couponView) }));
+  app.get('/coupons/:id/redemptions', async (req) => ({ items: s.coupons.redemptions(idParam.parse(req.params).id) }));
+  app.post('/coupons', async (req, reply) => {
+    elevated(req);
+    const c = saveCoupon(req);
+    audit(req, 'coupon.create', { type: 'coupon', id: c.id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId });
+    return reply.status(201).send(couponView(c));
+  });
+  app.post('/coupons/:id', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const c = saveCoupon(req, id);
+    audit(req, 'coupon.update', { type: 'coupon', id }, { code: c.code, discountType: c.discountType, referrerId: c.referrerId, enabled: c.enabled });
+    return couponView(c);
+  });
+  for (const [action, on] of [['enable', true], ['disable', false]] as const) {
+    app.post(`/coupons/:id/${action}`, async (req) => {
+      const { id } = idParam.parse(req.params);
+      const c = s.coupons.setEnabled(id, on);
+      audit(req, `coupon.${action}`, { type: 'coupon', id }, { code: c.code });
+      return couponView(c);
+    });
+  }
+
   app.get('/products', async () => ({ items: s.fees.listProducts().map(productView) }));
   app.post('/products', async (req, reply) => {
     elevated(req);

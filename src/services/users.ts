@@ -10,6 +10,8 @@ export interface User {
   role: UserRole;
   emailVerified: boolean;
   totpEnabled: boolean;
+  /** A second password (二次密码) is set for step-up verification. */
+  securityPasswordEnabled: boolean;
   disabled: boolean;
   /** Per-user card limit override; null = platform default. */
   maxCards: number | null;
@@ -25,6 +27,7 @@ export interface UserRow {
   email_verified_at: string | null;
   disabled_at: string | null;
   totp_secret: string | null;
+  security_password_hash?: string | null;
   max_cards: number | null;
   max_single_use_cards: number | null;
   created_at: string;
@@ -36,6 +39,7 @@ export const toUser = (r: UserRow): User => ({
   role: r.role ?? 'user',
   emailVerified: Boolean(r.email_verified_at),
   totpEnabled: Boolean(r.totp_secret),
+  securityPasswordEnabled: Boolean(r.security_password_hash),
   disabled: Boolean(r.disabled_at),
   maxCards: r.max_cards ?? null,
   maxSingleUseCards: r.max_single_use_cards ?? null,

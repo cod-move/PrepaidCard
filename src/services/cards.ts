@@ -12,6 +12,8 @@ import { AppError, badRequest, conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
 import { ProviderError, type CardDetailsDisplay, type ProviderCard } from '../providers/types.ts';
 import type { CardholderService } from './cardholders.ts';
+import type { CouponQuote, CouponService } from './coupons.ts';
+import type { ReferralService } from './referrals.ts';
 import { productAllows, type AmountRange, type CardKind, type CardProduct, type FeeService } from './fees.ts';
 import type { WalletService } from './wallet.ts';
 
@@ -34,8 +36,10 @@ export interface Card {
   failureReason: string | null;
   settledAt: string | null;
   productId: string | null;
-  /** Platform issuing fee charged from the wallet (minor units, card currency). */
+  /** Platform issuing fee charged from the wallet (minor units, card currency), after any coupon. */
   issueFee: number;
+  /** Card-issue coupon used, if any. */
+  couponId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -60,6 +64,7 @@ interface Row {
   settled_at: string | null;
   product_id: string | null;
   issue_fee: number;
+  coupon_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -83,6 +88,7 @@ const toCard = (r: Row): Card => ({
   settledAt: r.settled_at,
   productId: r.product_id,
   issueFee: Number(r.issue_fee ?? 0),
+  couponId: r.coupon_id ?? null,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -110,6 +116,8 @@ export interface IssueCardRequest {
   createdBy: string;
   /** Card product (BIN). Defaults to the first enabled product, if any are configured. */
   productId?: string;
+  /** Card-issue coupon code: lowers the issue fee, and may bind the user to the coupon's referrer. */
+  couponCode?: string;
 }
 
 export interface CardServiceOptions {
@@ -119,6 +127,8 @@ export interface CardServiceOptions {
   maxCards?: (userId: string, kind: CardKind) => number;
   /** Platform-wide card amount ranges; a product's own range wins. */
   defaultAmountRanges?: () => Record<CardKind, AmountRange>;
+  coupons?: CouponService;
+  referrals?: ReferralService;
 }
 
 const NO_RANGE: AmountRange = { min: 0, max: 0 };
@@ -135,9 +145,13 @@ export class CardService {
   private readonly fees: FeeService | undefined;
   private readonly maxCards: (userId: string, kind: CardKind) => number;
   private readonly defaultAmountRanges: () => Record<CardKind, AmountRange>;
+  private readonly coupons: CouponService | undefined;
+  private readonly referrals: ReferralService | undefined;
 
   constructor(db: Db, providers: ProviderRegistry, cardholders: CardholderService, wallet: WalletService, opts: CardServiceOptions = {}) {
     this.db = db;
+    this.coupons = opts.coupons;
+    this.referrals = opts.referrals;
     this.providers = providers;
     this.cardholders = cardholders;
     this.wallet = wallet;
@@ -277,7 +291,9 @@ export class CardService {
     if (range.max > 0 && cardAmount > range.max) throw badRequest('amount_above_max', `${label}额度不能超过 ${fmt(range.max, req.currency.toUpperCase())}`);
 
     const productId = product?.id ?? null;
-    const issueFee = this.fees?.issueFee(userId, productId, currency, kind === 'singleUse') ?? 0;
+    const fullFee = this.fees?.issueFee(userId, productId, currency, kind === 'singleUse') ?? 0;
+    const coupon = this.quoteCoupon(userId, req.couponCode, { currency, productId, fee: fullFee });
+    const issueFee = fullFee - (coupon?.discount ?? 0);
     const controls: CardControls = {
       currency,
       limits: [
@@ -299,10 +315,15 @@ export class CardService {
       this.db
         .prepare(
           `INSERT INTO cards (id, user_id, cardholder_id, provider, idempotency_key, status, form_factor, funding_mode, currency,
-                              allocated_amount, controls_json, nickname, product_id, issue_fee, single_use, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'CREATING', 'VIRTUAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              allocated_amount, controls_json, nickname, product_id, issue_fee, single_use, coupon_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'CREATING', 'VIRTUAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, userId, holder.id, holder.provider, req.idempotencyKey, fundingMode, currency, allocated, JSON.stringify(controls), req.nickname ?? null, productId, issueFee, req.singleUse ? 1 : 0, now, now);
+        .run(id, userId, holder.id, holder.provider, req.idempotencyKey, fundingMode, currency, allocated, JSON.stringify(controls), req.nickname ?? null, productId, issueFee, req.singleUse ? 1 : 0, coupon?.coupon.id ?? null, now, now);
+      if (coupon) {
+        this.coupons!.redeem(userId, id, currency, coupon);
+        // Bound before the fee is charged, so the referrer already earns on this card's fee.
+        if (coupon.coupon.referrerId) this.referrals?.bind(userId, coupon.coupon.referrerId, coupon.coupon.id);
+      }
       if (issueFee > 0) {
         this.wallet.apply({ userId, currency, type: 'FEE', availableDelta: -issueFee, cardId: id, reference: `fee:issue:${id}`, note: 'issue' });
       }
@@ -357,8 +378,16 @@ export class CardService {
     return card.id;
   }
 
+  /** The coupon's effect on this card, or null without a code. Throws when the code does not apply. */
+  quoteCoupon(userId: string, code: string | undefined, ctx: { currency: string; productId: string | null; fee: number }): CouponQuote | null {
+    if (!code?.trim()) return null;
+    if (!this.coupons) throw badRequest('coupons_unavailable', '暂不支持开卡券');
+    return this.coupons.quote(userId, code, ctx);
+  }
+
   private async markFailed(card: Card, reason: string): Promise<void> {
     this.db.prepare(`UPDATE cards SET status = 'FAILED', failure_reason = ?, updated_at = ? WHERE id = ?`).run(reason.slice(0, 500), nowIso(), card.id);
+    this.coupons?.release(card.id);
     if (card.issueFee > 0) {
       transaction(this.db, () => {
         if (this.wallet.hasReference(`fee:issue-refund:${card.id}`)) return;

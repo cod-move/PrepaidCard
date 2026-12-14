@@ -20,6 +20,7 @@ const routes = [
   [/^\/transactions$/, transactionsPage, 'tx'],
   [/^\/channels$/, channelsPage, 'channels'],
   [/^\/pricing$/, pricingPage, 'pricing'],
+  [/^\/coupons$/, couponsPage, 'coupons'],
   [/^\/deposits$/, depositsPage, 'deposits'],
   [/^\/settings$/, settingsPage, 'settings'],
   [/^\/emails$/, emailsPage, 'emails'],
@@ -34,6 +35,7 @@ const NAV = [
   ['deposits', '/deposits', '充值订单', icons.wallet],
   ['channels', '/channels', '渠道管理', icons.bolt],
   ['pricing', '/pricing', '产品与费率', icons.tag],
+  ['coupons', '/coupons', '优惠券', icons.gift],
   ['settings', '/settings', '系统设置', icons.settings],
   ['emails', '/emails', '邮件', icons.mail],
   ['audit', '/audit', '审计日志', icons.file],
@@ -133,6 +135,7 @@ async function guarded(fn, reason = '此操作涉及资金或费率，需要二�
 // =====================================================================
 const pill = ([label, tone]) => html`<span class="pill ${tone}">${label}</span>`;
 const bps = (n) => `${+(n / 100).toFixed(2)}%`;
+const COMMISSION_KIND = { issue: '开卡费', deposit: '充值手续费', fx: '换汇费' };
 const KIND = { ISSUE: '开卡费', ISSUE_SINGLE_USE: '一次性卡开卡费', DEPOSIT: '充值手续费', FX: '换汇费' };
 const isIssueKind = (k) => k === 'ISSUE' || k === 'ISSUE_SINGLE_USE';
 const CARD_STATUS = {
@@ -142,7 +145,7 @@ const CARD_STATUS = {
 const TX_STATUS = { PENDING: ['处理中', 'warn'], CLEARED: ['已入账', 'ok'], REVERSED: ['已撤销', ''], EXPIRED: ['已过期', ''], DECLINED: ['已拒绝', 'bad'], REFUNDED: ['已退款', 'info'] };
 const LEDGER = {
   DEPOSIT: '充值', CARD_RESERVE: '划入卡片', CARD_RELEASE: '卡片退回', CARD_SPEND: '卡片消费', AUTH_HOLD: '授权冻结', AUTH_RELEASE: '冻结释放',
-  CAPTURE: '扣款', REFUND: '退款', FEE: '手续费', FEE_REFUND: '手续费退回', ADJUSTMENT: '人工调整',
+  CAPTURE: '扣款', REFUND: '退款', FEE: '手续费', FEE_REFUND: '手续费退回', ADJUSTMENT: '人工调整', COMMISSION: '推广佣金',
 };
 const MAIL = { verify_email: '邮箱验证', reset_password: '重置密码', step_up: '安全验证码', password_changed: '密码已修改', smtp_test: '测试邮件' };
 const STATUS_MAIL = { LOGGED: ['仅记录', 'info'], SENT: ['已发送', 'ok'], FAILED: ['失败', 'bad'] };
@@ -203,7 +206,9 @@ async function overviewPage(root, _p, stale) {
         <td class="num">${money(w.held, w.currency)}</td><td class="num">${w.users}</td></tr>`))}</div>
     <div class="section-title"><h2>手续费收入</h2><a class="small" href="#/pricing">调整费率</a></div>
     <div class="panel">${table(['币种', '类型', ['金额', 'num']],
-      o.feeRevenue.map((r) => html`<tr><td><b>${r.currency}</b></td><td>${KIND[r.kind.toUpperCase()] ?? r.kind}</td><td class="num">${money(r.amount, r.currency)}</td></tr>`), '暂无手续费收入')}</div>`);
+      o.feeRevenue.map((r) => html`<tr><td><b>${r.currency}</b></td><td>${KIND[r.kind.toUpperCase()] ?? r.kind}</td><td class="num">${money(r.amount, r.currency)}</td></tr>`), '暂无手续费收入')}</div>
+    ${o.commissionPaid?.length ? html`<div class="section-title"><h2>已付分佣</h2><span class="small muted">从手续费中返给上级的部分</span></div>
+    <div class="panel">${table(['币种', ['金额', 'num']], o.commissionPaid.map((r) => html`<tr><td><b>${r.currency}</b></td><td class="num">${money(r.amount, r.currency)}</td></tr>`))}</div>` : ''}`);
 }
 
 async function usersPage(root, _p, stale) {
@@ -245,13 +250,23 @@ async function userDetailPage(root, [id], stale) {
         <div><dt>实名认证</dt><dd>${d.kyc[0] ? html`<a href="#/kyc/${d.kyc[0].id}">${pill(KYC[d.kyc[0].status])}</a> ${d.kyc[0].fullName}` : '未提交'}</dd></div>
         <div><dt>渠道持卡人</dt><dd>${d.cardholders.length ? d.cardholders.map((c) => html`<div>${holderText(c)}${c.status !== 'DELETED' ? html` <button class="btn ghost sm" data-holder-refresh="${c.id}" title="从渠道拉取最新状态">刷新</button>` : ''}</div>`) : '未开卡'}
           ${d.kyc[0]?.status === 'APPROVED' && d.cardholders.some((c) => c.type === 'DELEGATE' && c.status !== 'DELETED') ? html`<button class="btn ghost sm" data-kyc-sync>同步实名到渠道</button>` : ''}</dd></div>
-        <div><dt>二次验证</dt><dd>${u.totpEnabled ? '身份验证器' : '邮箱验证码'}</dd></div>
+        <div><dt>二次验证</dt><dd>${[u.totpEnabled ? '身份验证器' : '', u.securityPasswordEnabled ? '二次密码' : '', '邮箱验证码'].filter(Boolean).join(' / ')}</dd></div>
+        <div><dt>上级</dt><dd>${d.referral.referrer ? html`<a href="#/users/${d.referral.referrer.id}">${d.referral.referrer.email}</a> <small class="muted">${fmtDate(d.referral.referredAt, false)} 起</small>` : '无'}
+          <button class="btn ghost sm" data-referral>修改</button></dd></div>
+        <div><dt>分佣比例</dt><dd>${d.referral.commissionBps === null ? '不是分佣者' : bps(d.referral.commissionBps)} <small class="muted">下级 ${d.referral.referrals} 人${d.referral.earned.length ? ` · 累计佣金 ${d.referral.earned.map((e) => money(e.amount, e.currency)).join('、')}` : ''}</small></dd></div>
         <div><dt>普通卡上限</dt><dd>${limitText(u.maxCards ?? settings.cards.defaultMaxCards)} <small class="muted">${u.maxCards === null ? '（平台默认）' : '（单独设置）'} · 持有 ${liveOf(false)} 张</small>
           <button class="btn ghost sm" data-max-cards>修改</button></dd></div>
         <div><dt>一次性卡上限</dt><dd>${limitText(u.maxSingleUseCards ?? settings.cards.defaultMaxSingleUseCards)} <small class="muted">${u.maxSingleUseCards === null ? '（平台默认）' : '（单独设置）'} · 持有 ${liveOf(true)} 张</small></dd></div></dl></div>
       <div class="panel panel-pad"><h2>钱包</h2><dl class="kv">${d.balances.length ? d.balances.map((b) => html`
         <div><dt>${b.currency}</dt><dd>${money(b.available, b.currency)} <small class="muted">冻结 ${money(b.held, b.currency)} · 卡内 ${money(b.reserved, b.currency)}</small></dd></div>`) : html`<div><dt>—</dt><dd>暂无余额</dd></div>`}</dl></div>
     </div>
+    ${d.referrals.length || d.commissions.length ? html`<div class="section-title"><h2>下级与佣金</h2><span class="small muted">下级 ${d.referral.referrals} 人</span></div>
+    <div class="grid-2">
+      <div class="panel">${table(['下级', '绑定时间', ['带来佣金', 'num']], d.referrals.map((r) => html`<tr><td><a href="#/users/${r.id}">${r.email}</a></td><td>${fmtDate(r.referredAt)}</td>
+        <td class="num">${r.earned.length ? r.earned.map((e) => money(e.amount, e.currency)).join(' / ') : '—'}</td></tr>`), '暂无下级')}</div>
+      <div class="panel">${table(['时间', '下级', '类型', ['手续费', 'num'], ['佣金', 'num']], d.commissions.map((c) => html`<tr><td>${fmtDate(c.createdAt)}</td><td class="small">${c.userEmail}</td>
+        <td>${COMMISSION_KIND[c.kind] ?? c.kind}</td><td class="num">${money(c.feeAmount, c.currency)}</td><td class="num ${c.amount > 0 ? 'pos' : ''}">${money(c.amount, c.currency)}</td></tr>`), '暂无佣金')}</div>
+    </div>` : ''}
     <div class="section-title"><h2>专属费率</h2><button class="btn sm" data-add-rule>${raw(icons.plus)}添加</button></div>
     <div class="panel">${table(['类型', '适用', ['固定', 'num'], ['比例', 'num'], ''],
       d.feeRules.map((r) => html`<tr><td>${KIND[r.kind]}</td><td>${isIssueKind(r.kind) ? productName(r.productId) : ''}${r.currency ? html` <span class="code-chip">${r.currency}</span>` : ''}</td>
@@ -300,6 +315,23 @@ async function userDetailPage(root, [id], stale) {
   const en = $('[data-enable]', root);
   en?.addEventListener('click', () => withBusy(en, async () => { await adminApi('POST', `/users/${id}/enable`); done('账户已启用'); }));
   $('[data-add-rule]', root).addEventListener('click', () => openRuleSheet(products.items, { userId: id }));
+  $('[data-referral]', root).addEventListener('click', () => openSheet({
+    title: '推广分佣',
+    submitLabel: '保存',
+    body: html`<div class="form">
+      <label class="field"><span>上级邮箱（留空 = 无上级）</span><input class="input" name="referrer" value="${d.referral.referrer?.email ?? ''}" placeholder="分佣者的登录邮箱"></label>
+      <p class="small muted">改上级只影响之后产生的手续费，已发的佣金不变。用户第一次用带分佣者的开卡券开卡时会自动绑定上级，已有上级的不会被替换。</p>
+      <label class="field"><span>该用户作为分佣者的比例（%，留空 = 不是分佣者）</span><input class="input" name="rate" inputmode="decimal" value="${d.referral.commissionBps === null ? '' : d.referral.commissionBps / 100}" placeholder="如 20"></label>
+      <p class="small muted">下级每付一笔手续费（开卡费、充值手续费、换汇费），按这个比例立即返到该用户钱包；手续费退回时佣金一并扣回。</p></div>`,
+    async onSubmit(form) {
+      const v = form.rate.value.trim();
+      const rate = v === '' ? null : Math.round(Number(v) * 100);
+      if (rate !== null && !(Number.isInteger(rate) && rate >= 0 && rate <= 10_000)) throw new Error('比例需在 0–100 之间');
+      const r = await guarded(() => adminApi('POST', `/users/${id}/referral`, { commissionBps: rate, referrerEmail: form.referrer.value.trim() || null }), '修改分佣设置需要二次验证');
+      if (!r) throw new Error('需要完成二次验证');
+      done('已保存');
+    },
+  }));
   bindLimits(root, d.cards);
   root.querySelectorAll('[data-card-delete]').forEach((b) => b.addEventListener('click', async () => {
     if (await deleteFailedCard(b.dataset.cardDelete)) rerender();
@@ -775,6 +807,133 @@ function openChannelSheet(c, creatableTypes) {
       const r = await guarded(() => adminApi('POST', editing ? `/channels/${c.name}` : '/channels', body), '修改渠道需要二次验证');
       if (!r) throw new Error('需要完成二次验证');
       toast(editing ? '渠道已保存' : '渠道已创建，记得在上游后台配置 Webhook 地址', 'success', 4000);
+      rerender();
+    },
+  });
+}
+
+// ---------- coupons ----------
+const DISCOUNT = { FREE: '免开卡费', FIXED: '抵扣金额', PERCENT: '按比例折扣' };
+const discountText = (c) => (c.discountType === 'FREE' ? '免开卡费' : c.discountType === 'FIXED' ? `减 ${money(c.amount, c.currency)}` : `开卡费 ${bps(10_000 - c.percentBps)}（减 ${bps(c.percentBps)}）`);
+const toLocalInput = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+};
+const fromLocalInput = (v) => (v ? new Date(v).toISOString() : null);
+const couponState = (c) => {
+  const now = new Date().toISOString();
+  if (!c.enabled) return ['已停用', ''];
+  if (c.expiresAt && now >= c.expiresAt) return ['已过期', ''];
+  if (c.startsAt && now < c.startsAt) return ['未开始', 'info'];
+  if (c.maxUses && c.used >= c.maxUses) return ['已用完', 'warn'];
+  return ['可用', 'ok'];
+};
+
+async function couponsPage(root, _p, stale) {
+  const [r, products] = await Promise.all([adminApi('GET', '/coupons'), adminApi('GET', '/products')]);
+  if (stale()) return;
+  root.innerHTML = String(html`
+    <div class="page-head"><div><h1>优惠券</h1><p class="sub muted small">开卡券：开卡时输入券码抵扣开卡费。券可关联分佣者，用户用券开卡后自动成为该分佣者的下级。</p></div>
+      <button class="btn primary" data-new>${raw(icons.plus)}新建开卡券</button></div>
+    <div class="panel">${table(['券码', '优惠', '限制', ['已用', 'num'], '分佣者', '状态', ''],
+      r.items.map((c) => html`<tr><td><b class="mono">${c.code}</b><div class="small muted">${c.name}</div></td><td>${discountText(c)}</td>
+        <td class="small">${[c.productName ?? '全部产品', c.currency && c.discountType !== 'FIXED' ? c.currency : '', c.perUserLimit ? `每人 ${c.perUserLimit} 次` : '每人不限',
+          c.expiresAt ? `${fmtDate(c.expiresAt, false)} 截止` : ''].filter(Boolean).join(' · ')}</td>
+        <td class="num">${c.used}${c.maxUses ? ` / ${c.maxUses}` : ''}</td>
+        <td class="small">${c.referrerEmail ? html`<a href="#/users/${c.referrerId}">${c.referrerEmail}</a>` : '—'}</td><td>${pill(couponState(c))}</td>
+        <td class="num"><button class="btn ghost sm" data-uses="${c.id}">记录</button><button class="btn ghost sm" data-edit="${c.id}">编辑</button>
+          <button class="btn ghost sm ${c.enabled ? 'danger' : ''}" data-toggle="${c.id}">${c.enabled ? '停用' : '启用'}</button></td></tr>`), '还没有优惠券')}</div>`);
+  const byId = (id) => r.items.find((c) => c.id === id);
+  $('[data-new]', root).addEventListener('click', () => openCouponSheet(null, products.items));
+  root.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => openCouponSheet(byId(b.dataset.edit), products.items)));
+  root.querySelectorAll('[data-toggle]').forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
+    const c = byId(b.dataset.toggle);
+    await adminApi('POST', `/coupons/${c.id}/${c.enabled ? 'disable' : 'enable'}`);
+    toast(c.enabled ? '已停用' : '已启用', 'success');
+    rerender();
+  })));
+  root.querySelectorAll('[data-uses]').forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
+    const c = byId(b.dataset.uses);
+    const u = await adminApi('GET', `/coupons/${c.id}/redemptions`);
+    openSheet({
+      title: `使用记录 · ${c.code}`,
+      body: html`<div class="stack">${table(['时间', '用户', ['开卡费', 'num'], ['抵扣', 'num'], ''],
+        u.items.map((x) => html`<tr><td>${fmtDate(x.createdAt)}</td><td><a href="#/users/${x.userId}">${x.userEmail}</a></td><td class="num">${money(x.feeBefore, x.currency)}</td>
+          <td class="num">${money(x.discount, x.currency)}</td><td>${x.releasedAt ? pill(['开卡失败，已退回', '']) : ''}</td></tr>`), '还没有人用过')}</div>`,
+    });
+  })));
+}
+
+function openCouponSheet(c, products) {
+  openSheet({
+    title: c ? `编辑开卡券 · ${c.code}` : '新建开卡券',
+    submitLabel: '保存',
+    body: html`<div class="form">
+      <div class="fields-2">
+        <label class="field"><span>券码</span><input class="input mono" name="code" value="${c?.code ?? ''}" maxlength="32" placeholder="如 VIP2026"></label>
+        <label class="field"><span>名称</span><input class="input" name="name" value="${c?.name ?? ''}" maxlength="60" placeholder="如 新用户免开卡费"></label>
+      </div>
+      <div class="fields-3">
+        <label class="field"><span>优惠方式</span><select class="input" name="type">${Object.entries(DISCOUNT).map(([k, l]) => html`<option value="${k}" ${(c?.discountType ?? 'FREE') === k ? 'selected' : ''}>${l}</option>`)}</select></label>
+        <label class="field" data-f="amount"><span>抵扣金额</span><input class="input" name="amount" inputmode="decimal" value="${c?.discountType === 'FIXED' ? c.amount / 100 : ''}" placeholder="如 5.00"></label>
+        <label class="field" data-f="percent"><span>减免比例（%）</span><input class="input" name="percent" inputmode="decimal" value="${c?.discountType === 'PERCENT' ? c.percentBps / 100 : ''}" placeholder="如 50 = 开卡费五折"></label>
+        <label class="field"><span data-cur-label>币种</span><select class="input" name="currency"><option value="">不限</option>${CURRENCIES.map((x) => html`<option ${c?.currency === x ? 'selected' : ''}>${x}</option>`)}</select></label>
+      </div>
+      <label class="field"><span>适用卡产品</span><select class="input" name="productId"><option value="">全部产品</option>${products.map((p) => html`<option value="${p.id}" ${c?.productId === p.id ? 'selected' : ''}>${p.name}</option>`)}</select></label>
+      <div class="fields-2">
+        <label class="field"><span>总共可用次数（0 = 不限）</span><input class="input" name="maxUses" inputmode="numeric" value="${c?.maxUses ?? 0}"></label>
+        <label class="field"><span>每人可用次数（0 = 不限）</span><input class="input" name="perUser" inputmode="numeric" value="${c?.perUserLimit ?? 1}"></label>
+      </div>
+      <div class="fields-2">
+        <label class="field"><span>开始时间（可选）</span><input class="input" type="datetime-local" name="startsAt" value="${toLocalInput(c?.startsAt)}"></label>
+        <label class="field"><span>结束时间（可选）</span><input class="input" type="datetime-local" name="expiresAt" value="${toLocalInput(c?.expiresAt)}"></label>
+      </div>
+      <label class="field"><span>关联分佣者邮箱（可选）</span><input class="input" name="referrer" value="${c?.referrerEmail ?? ''}" placeholder="用户用这张券开卡后成为他的下级"></label>
+      <p class="small muted">分佣者的佣金比例在「用户 → 详情 → 上级 / 分佣比例」里设置；没设比例时只绑定上下级，不返佣。已有上级的用户用券不会换上级。</p>
+      <label class="field"><span>备注（可选）</span><input class="input" name="note" value="${c?.note ?? ''}" maxlength="200"></label>
+      ${c ? '' : html`<label class="check"><input type="checkbox" name="enabled" checked> 立即启用</label>`}
+    </div>`,
+    onOpen(dlg) {
+      const form = $('form', dlg);
+      const sync = () => {
+        const t = form.type.value;
+        $('[data-f=amount]', dlg).style.display = t === 'FIXED' ? '' : 'none';
+        $('[data-f=percent]', dlg).style.display = t === 'PERCENT' ? '' : 'none';
+        $('[data-cur-label]', dlg).textContent = t === 'FIXED' ? '币种（必填）' : '限定币种';
+      };
+      form.type.addEventListener('change', sync);
+      sync();
+    },
+    async onSubmit(form) {
+      const t = form.type.value;
+      const int = (el, label) => {
+        const n = Number(el.value.trim() || 0);
+        if (!(Number.isInteger(n) && n >= 0)) throw new Error(`${label}请填 0 或正整数`);
+        return n;
+      };
+      const body = {
+        code: form.code.value.trim(), name: form.name.value.trim(), discountType: t,
+        currency: form.currency.value || null, productId: form.productId.value || null,
+        maxUses: int(form.maxUses, '总共可用次数'), perUserLimit: int(form.perUser, '每人可用次数'),
+        startsAt: fromLocalInput(form.startsAt.value), expiresAt: fromLocalInput(form.expiresAt.value),
+        referrerEmail: form.referrer.value.trim() || null, note: form.note.value.trim() || null,
+      };
+      if (!body.code) throw new Error('请填写券码');
+      if (!body.name) throw new Error('请填写名称');
+      if (t === 'FIXED') {
+        if (!body.currency) throw new Error('抵扣金额券需要选择币种');
+        body.amount = toMinor(form.amount.value, body.currency);
+        if (!(body.amount > 0)) throw new Error('请填写抵扣金额');
+      }
+      if (t === 'PERCENT') {
+        body.percentBps = Math.round(Number(form.percent.value) * 100);
+        if (!(body.percentBps > 0 && body.percentBps <= 10_000)) throw new Error('减免比例需在 0–100 之间');
+      }
+      if (!c) body.enabled = form.enabled.checked;
+      const r = await guarded(() => adminApi('POST', c ? `/coupons/${c.id}` : '/coupons', body), '修改优惠券需要二次验证');
+      if (!r) throw new Error('需要完成二次验证');
+      toast(c ? '已保存' : `开卡券 ${r.code} 已创建`, 'success');
       rerender();
     },
   });
@@ -1281,7 +1440,7 @@ async function emailsPage(root, _p, stale) {
 
 const ACTION = {
   'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
-  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片',
+  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片', 'coupon.create': '新建优惠券', 'coupon.update': '修改优惠券', 'coupon.enable': '启用优惠券', 'coupon.disable': '停用优惠券', 'user.referral': '修改分佣设置',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
   'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.epay': '修改易支付', 'settings.currencies': '修改币种',

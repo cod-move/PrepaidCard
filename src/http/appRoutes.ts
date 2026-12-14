@@ -9,7 +9,7 @@ import { isIP } from 'node:net';
 import { z } from 'zod';
 import type { Services } from '../app.ts';
 import { AppError, notFound } from '../errors.ts';
-import { SESSION_TTL_MS } from '../services/auth.ts';
+import { maskEmail, SESSION_TTL_MS } from '../services/auth.ts';
 import type { Card } from '../services/cards.ts';
 import { productAllows, type CardProduct } from '../services/fees.ts';
 import type { User } from '../services/users.ts';
@@ -52,6 +52,12 @@ export function sessionHook(s: Services, isPublic: (url: string) => boolean) {
   };
 }
 
+/** What a coupon code does for a card of this product / currency / kind (throws when it does not apply). */
+function couponQuoteWith(s: Services, userId: string, code: string | undefined, cur: string, product: CardProduct | null, singleUse: boolean) {
+  const fee = s.fees.issueFee(userId, product?.id ?? null, cur, singleUse);
+  return s.cards.quoteCoupon(userId, code, { currency: cur, productId: product?.id ?? null, fee });
+}
+
 const pricingFor = (s: Services, userId: string, cur: string) => {
   const p = s.fees.pricing(userId, cur, (prod) => s.providers.issuable(s.cards.channelOf(prod)));
   // What each product can issue: the card kinds it offers (single-use also needs channel support)
@@ -91,6 +97,7 @@ const issueCard = z.object({
   singleUse: z.boolean().optional(),
   nickname: z.string().trim().max(40).optional(),
   productId: z.uuid().optional(),
+  couponCode: z.string().trim().max(40).optional(),
 });
 const code = z.object({ code: z.string().trim().regex(/^[0-9]{6}$/, '请输入 6 位验证码') });
 const linkToken = z.object({ token: z.string().min(20).max(200) });
@@ -138,6 +145,8 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   app.addHook('onRequest', sessionHook(s, (url) => PUBLIC.some((p) => url.startsWith(p))));
 
   const me = (req: FastifyRequest): User => req.user!;
+  const couponQuote = (userId: string, code: string | undefined, cur: string, product: CardProduct | null, singleUse: boolean) =>
+    couponQuoteWith(s, userId, code, cur, product, singleUse);
   const verified = (req: FastifyRequest): User => {
     const u = me(req);
     if (!u.emailVerified) throw new AppError(403, 'email_not_verified', '请先验证邮箱');
@@ -189,12 +198,32 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   });
 
   // ---------- second factor ----------
-  app.post('/step-up/start', async (req) => s.auth.startStepUp(me(req)));
+  app.post('/step-up/start', async (req) => {
+    const body = z.object({ method: z.enum(['totp', 'security_password', 'email']).optional() }).parse(req.body ?? {});
+    return s.auth.startStepUp(me(req), body.method);
+  });
   app.post('/step-up/verify', async (req) => {
-    const body = z.union([code, z.object({ password: z.string().min(1, '请输入密码').max(128) })]).parse(req.body);
+    const body = z
+      .union([
+        code.extend({ method: z.enum(['totp', 'email']).optional() }),
+        z.object({ securityPassword: z.string().min(1, '请输入二次密码').max(128) }),
+        z.object({ password: z.string().min(1, '请输入密码').max(128) }),
+      ])
+      .parse(req.body);
+    if ('securityPassword' in body) return s.auth.verifyStepUpSecurityPassword(me(req), req.session!.token, body.securityPassword);
     return 'password' in body
       ? s.auth.verifyStepUpPassword(me(req), req.session!.token, body.password)
-      : s.auth.verifyStepUp(me(req), req.session!.token, body.code);
+      : s.auth.verifyStepUp(me(req), req.session!.token, body.code, body.method);
+  });
+  // Second password (二次密码): another way to pass step-up, set and removed after a step-up.
+  app.post('/2fa/security-password', async (req) => {
+    if (!isElevated(req)) throw stepUpRequired();
+    const body = z.object({ password: z.string().max(128) }).parse(req.body);
+    return { user: await s.auth.setSecurityPassword(me(req), body.password) };
+  });
+  app.post('/2fa/security-password/remove', async (req) => {
+    if (!isElevated(req)) throw stepUpRequired();
+    return { user: s.auth.removeSecurityPassword(me(req)) };
   });
   app.post('/2fa/totp/setup', async (req) => {
     if (!isElevated(req)) throw stepUpRequired();
@@ -231,6 +260,8 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
         deposits: s.deposits.options().available,
       },
       cardQuota: s.cards.cardQuota(user.id),
+      // Users an admin made a referrer (分佣者) see their referral panel.
+      referral: ((r) => (r.commissionBps !== null || r.referrals > 0 ? { commissionBps: r.commissionBps, referrals: r.referrals, earned: r.earned } : null))(s.referrals.info(user.id)),
       currencies: { card: s.settings.get('currencies').card, deposit: s.deposits.options().currencies },
     };
   });
@@ -282,9 +313,35 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
     if (product?.requireKyc && s.kyc.state(user.id).status !== 'APPROVED') {
       throw new AppError(403, 'kyc_required', `「${product.name}」需要完成实名认证后才能开卡`);
     }
+    // A bad coupon is refused before anything is created upstream (checked again when issuing).
+    couponQuote(user.id, body.couponCode, body.currency, product, Boolean(body.singleUse));
     const ch = await s.cardholders.ensureForUser(user.id, user.email, s.cards.channelOf(product));
     const card = await s.cards.issue(user.id, { ...body, productId: product?.id, cardholderId: ch.id, createdBy: user.email });
     return reply.status(201).send(card);
+  });
+  /** Preview a card-issue coupon for the card being configured. */
+  app.get('/coupons/check', async (req) => {
+    const q = z.object({ code: z.string().trim().min(1, '请输入券码').max(40), currency, productId: z.uuid().optional(), singleUse: z.enum(['0', '1']).optional() }).parse(req.query);
+    const product = s.cards.resolveProduct(q.productId);
+    const quote = couponQuote(me(req).id, q.code, q.currency, product, q.singleUse === '1')!;
+    const c = quote.coupon;
+    return {
+      code: c.code, name: c.name, discountType: c.discountType, amount: c.amount, percentBps: c.percentBps, currency: c.currency,
+      expiresAt: c.expiresAt, feeBefore: quote.feeBefore, discount: quote.discount, fee: quote.feeBefore - quote.discount,
+    };
+  });
+  /** The signed-in user's referrals and commission (for users an admin made a referrer). */
+  app.get('/referrals', async (req) => {
+    const user = me(req);
+    const info = s.referrals.info(user.id);
+    return {
+      commissionBps: info.commissionBps,
+      referrals: info.referrals,
+      earned: info.earned,
+      users: s.referrals.referralsOf(user.id, 50).map((u) => ({ email: maskEmail(u.email), referredAt: u.referredAt, earned: u.earned })),
+      commissions: (s.referrals.commissionsOf(user.id, 50) as Array<Record<string, unknown>>).map(({ userId: _u, cardId: _c, userEmail, ...c }) => ({ ...c, userEmail: maskEmail(String(userEmail)) })),
+      coupons: s.coupons.list().filter((c) => c.referrerId === user.id && c.enabled).map((c) => ({ code: c.code, name: c.name, discountType: c.discountType, amount: c.amount, percentBps: c.percentBps, currency: c.currency, used: c.used, maxUses: c.maxUses, expiresAt: c.expiresAt })),
+    };
   });
   app.get('/cards/:id', async (req) => ownCard(req, idParam.parse(req.params).id));
   app.post('/cards/:id/freeze', async (req) => s.cards.freeze(ownCard(req, idParam.parse(req.params).id).id));

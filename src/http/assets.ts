@@ -42,10 +42,19 @@ export class AssetVersion {
     return this.cached.version;
   }
 
-  /** The page with its /assets/ and /admin/*.js references moved under /v/<version>/. */
-  page(file: string): string {
+  /** The page with its /assets/ and /admin/*.js references moved under /v/<version>/, and the site's name and icon. */
+  page(file: string, brand?: SiteBrand): string {
     const v = this.current;
-    return readFileSync(join(this.root, file), 'utf8').replace(/(href|src)="\/(assets|admin)\/([^"]+)"/g, `$1="/v/${v}/$2/$3"`);
+    let html = readFileSync(join(this.root, file), 'utf8');
+    if (brand) {
+      const name = escapeHtml(brand.name);
+      const icon = escapeHtml(brand.iconUrl);
+      html = html
+        .replace(/<title>[^<]*?(\s·\s[^<]*)?<\/title>/, (_m, rest: string | undefined) => `<title>${name}${rest ?? ''}</title>`)
+        .replace(/<link rel="icon" href="[^"]*" type="[^"]*">/, `<link rel="icon" href="${icon}">`)
+        .replace('</title>', `</title>\n  <meta name="site-name" content="${name}">\n  <meta name="site-icon" content="${brand.custom ? icon : ''}">`);
+    }
+    return html.replace(/(href|src)="\/(assets|admin)\/([^"]+)"/g, `$1="/v/${v}/$2/$3"`);
   }
 
   /** Absolute path of a versioned file, or undefined if it is not one we serve that way. */
@@ -62,11 +71,20 @@ export class AssetVersion {
   }
 }
 
+export interface SiteBrand {
+  name: string;
+  iconUrl: string;
+  /** An uploaded icon (shown as the logo too); false = the built-in one. */
+  custom: boolean;
+}
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
 /** Registers the HTML pages and /v/:version/* (call before @fastify/static, which serves everything else). */
-export function registerVersionedAssets(app: FastifyInstance, publicDir: string): void {
+export function registerVersionedAssets(app: FastifyInstance, publicDir: string, brand?: () => SiteBrand): void {
   const assets = new AssetVersion(publicDir);
   for (const [route, file] of Object.entries(PAGES)) {
-    app.get(route, async (_req, reply) => reply.header('Cache-Control', 'no-cache').type('text/html; charset=utf-8').send(assets.page(file)));
+    app.get(route, async (_req, reply) => reply.header('Cache-Control', 'no-cache').type('text/html; charset=utf-8').send(assets.page(file, brand?.())));
   }
   app.get('/index.html', async (_req, reply) => reply.redirect('/'));
   app.get('/admin', async (_req, reply) => reply.redirect('/admin/'));

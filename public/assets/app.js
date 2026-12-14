@@ -1,6 +1,6 @@
 import {
   $, $$, api, html, raw, icons, money, toMinor, fmtDate, dayLabel, toast, openSheet, confirmSheet, withBusy, CURRENCIES,
-  hashRoute, withStepUp, openOutbox, setDevMail, fractionDigits,
+  hashRoute, withStepUp, openOutbox, setDevMail, fractionDigits, site, brandHtml,
 } from './lib.js';
 
 // =====================================================================
@@ -80,7 +80,7 @@ const NAV = [
   ['transactions', '/transactions', '交易', icons.list],
   ['profile', '/profile', '我的', icons.user],
 ];
-const brand = html`<div class="brand"><span class="brand-logo">${raw(icons.card)}</span>VCard</div>`;
+const brand = brandHtml(icons.card);
 
 function ensureShell(active) {
   if (!$('#content')) {
@@ -1388,7 +1388,7 @@ function renderAuth(mode, query = new URLSearchParams()) {
             <div>${raw(icons.snow)}一键冻结 / 注销，未用额度自动退回</div>
           </div>
         </div>
-        <p class="small">© VCard</p>
+        <p class="small">© ${site.name}</p>
       </section>
       <section class="auth-form">
         <form class="auth-box form" novalidate>

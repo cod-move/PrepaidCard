@@ -94,7 +94,8 @@ export interface DepositServiceOptions {
   /** In priority order; the first enabled one takes new orders. */
   gateways: PaymentGateway[];
   publicBaseUrl: string;
-  appName: string;
+  /** Site name in the payment description (may change at runtime). */
+  appName: string | (() => string);
   fees?: FeeService;
   /** Wallet currencies the platform offers for top-up; intersected with what the gateway supports. */
   currencies?: () => readonly string[];
@@ -106,7 +107,7 @@ export class DepositService {
   private readonly wallet: WalletService;
   private readonly gateways: PaymentGateway[];
   private readonly publicBaseUrl: string;
-  private readonly appName: string;
+  private readonly appName: () => string;
   private readonly fees: FeeService | undefined;
   private readonly allowed: (() => readonly string[]) | undefined;
   private readonly log: NonNullable<DepositServiceOptions['logger']>;
@@ -116,7 +117,8 @@ export class DepositService {
     this.wallet = wallet;
     this.gateways = opts.gateways;
     this.publicBaseUrl = opts.publicBaseUrl;
-    this.appName = opts.appName;
+    const name = opts.appName;
+    this.appName = typeof name === 'function' ? name : () => name;
     this.fees = opts.fees;
     this.allowed = opts.currencies;
     this.log = opts.logger ?? { info: () => {}, warn: () => {} };
@@ -256,7 +258,7 @@ export class DepositService {
         amount,
         notifyUrl: this.notifyUrl(g.name),
         redirectUrl: this.returnUrl(g.name, id),
-        description: `${this.appName} 钱包充值`,
+        description: `${this.appName()} 钱包充值`,
         ...(lim.method ? { method: lim.method } : {}),
         ...(payer.ip ? { clientIp: payer.ip } : {}),
         ...(payer.device ? { device: payer.device } : {}),

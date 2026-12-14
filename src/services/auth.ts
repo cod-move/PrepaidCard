@@ -72,7 +72,8 @@ export interface AuthDeps {
   limiter: RateLimiter;
   /** e.g. http://localhost:3000 — used to build links in emails. */
   publicBaseUrl: string;
-  appName?: string;
+  /** Site name in email subjects and the authenticator label (may change at runtime). */
+  appName?: string | (() => string);
   /** Dev tools on: mail that is not delivered can still be read in the local outbox, so email codes work. */
   devOutbox?: boolean;
 }
@@ -87,11 +88,12 @@ export interface SessionInfo {
 
 export class AuthService {
   private readonly d: AuthDeps;
-  private readonly appName: string;
+  private readonly appName: () => string;
 
   constructor(deps: AuthDeps) {
     this.d = deps;
-    this.appName = deps.appName ?? 'VCard';
+    const name = deps.appName ?? 'VCard';
+    this.appName = typeof name === 'function' ? name : () => name;
   }
 
   // ---------------- registration & login ----------------
@@ -165,7 +167,7 @@ export class AuthService {
       to: user.email,
       userId: user.id,
       purpose: 'verify_email',
-      subject: `【${this.appName}】请验证你的邮箱`,
+      subject: `【${this.appName()}】请验证你的邮箱`,
       text: `你好，\n\n请点击以下链接完成邮箱验证（24 小时内有效）：\n${this.d.publicBaseUrl}/#/verify-email?token=${token}\n\n如果不是你本人注册，请忽略此邮件。`,
     });
   }
@@ -193,7 +195,7 @@ export class AuthService {
       to: norm,
       userId: row.id,
       purpose: 'reset_password',
-      subject: `【${this.appName}】重置密码`,
+      subject: `【${this.appName()}】重置密码`,
       text: `你好，\n\n我们收到了重置密码的请求。请点击以下链接设置新密码（1 小时内有效）：\n${this.d.publicBaseUrl}/#/reset-password?token=${token}\n\n如果不是你本人操作，请忽略此邮件，你的密码不会被更改。`,
     });
   }
@@ -210,7 +212,7 @@ export class AuthService {
     await this.d.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
     const user = await this.d.users.get(userId);
     await this.d.mailer.send({
-      to: user.email, userId, purpose: 'password_changed', subject: `【${this.appName}】你的密码已修改`,
+      to: user.email, userId, purpose: 'password_changed', subject: `【${this.appName()}】你的密码已修改`,
       text: '你的账户密码刚刚被重置，所有设备已退出登录。如果不是你本人操作，请立即联系客服。',
     });
     return { user, token: await this.createSession(userId) };
@@ -259,7 +261,7 @@ export class AuthService {
       to: user.email,
       userId: user.id,
       purpose: 'step_up',
-      subject: `【${this.appName}】安全验证码 ${code}`,
+      subject: `【${this.appName()}】安全验证码 ${code}`,
       text: `你的安全验证码是：${code}\n\n10 分钟内有效。我们不会以任何方式向你索要验证码，请勿告诉他人。`,
     });
     if (status === 'FAILED') {
@@ -328,7 +330,7 @@ export class AuthService {
     if (user.totpEnabled) throw new AppError(409, 'totp_enabled', '已开启验证器');
     const secret = generateTotpSecret();
     await this.d.db.prepare('UPDATE users SET totp_pending_secret = ? WHERE id = ?').run(this.d.box.seal(secret), user.id);
-    const uri = otpauthUri(secret, user.email, this.appName);
+    const uri = otpauthUri(secret, user.email, this.appName());
     const svg = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
     return { secret, uri, qrDataUrl: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
   }

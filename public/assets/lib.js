@@ -26,6 +26,15 @@ export function html(strings, ...values) {
 }
 
 export const $ = (sel, root = document) => root.querySelector(sel);
+
+// Site name and icon, written into the page by the server (admin console → 系统设置 → 站点).
+const meta = (name) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content') ?? '';
+export const site = { name: meta('site-name') || 'VCard', icon: meta('site-icon') };
+
+/** The header brand: the uploaded icon (else the given built-in one) and the site name. */
+export const brandHtml = (fallbackIcon, suffix = '') => html`<div class="brand">${site.icon
+  ? html`<span class="brand-logo custom"><img src="${site.icon}" alt=""></span>`
+  : html`<span class="brand-logo">${raw(fallbackIcon)}</span>`}<span class="brand-name">${site.name}${suffix}</span></div>`;
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 // ---------- API ----------

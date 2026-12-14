@@ -3,7 +3,7 @@
 
 import {
   $, $$, api, adminApi, html, raw, icons, money, toMinor, fmtDate, toast, openSheet, confirmSheet, withBusy, withStepUp,
-  hashRoute, setDevMail, CURRENCIES, fractionDigits,
+  hashRoute, setDevMail, CURRENCIES, fractionDigits, brandHtml, site,
 } from '../assets/lib.js';
 
 const state = { me: null };
@@ -84,7 +84,7 @@ window.addEventListener('auth:required', () => { state.me = null; app.innerHTML 
 // =====================================================================
 // shell
 // =====================================================================
-const brand = html`<div class="brand"><span class="brand-logo">${raw(icons.settings)}</span>VCard 管理后台</div>`;
+let brand = brandHtml(icons.settings, ' 管理后台');
 
 function ensureShell(active) {
   if (!$('#content')) {
@@ -136,6 +136,7 @@ async function guarded(fn, reason = '此操作涉及资金或费率，需要二�
 const pill = ([label, tone]) => html`<span class="pill ${tone}">${label}</span>`;
 const bps = (n) => `${+(n / 100).toFixed(2)}%`;
 const COMMISSION_KIND = { issue: '开卡费', deposit: '充值手续费', fx: '换汇费' };
+const ICON_TYPE = { 'image/png': 'PNG', 'image/jpeg': 'JPG', 'image/gif': 'GIF', 'image/webp': 'WebP', 'image/x-icon': 'ICO', 'image/svg+xml': 'SVG' };
 const KIND = { ISSUE: '开卡费', ISSUE_SINGLE_USE: '一次性卡开卡费', DEPOSIT: '充值手续费', FX: '换汇费' };
 const isIssueKind = (k) => k === 'ISSUE' || k === 'ISSUE_SINGLE_USE';
 const CARD_STATUS = {
@@ -1234,7 +1235,7 @@ const major = (minor) => (minor / 100).toFixed(2);
 async function settingsPage(root, _p, stale) {
   const st = await adminApi('GET', '/settings');
   if (stale()) return;
-  const { smtp, cards, bepusdt: b, epay: ep, deposits, currencies: cu } = st;
+  const { branding: br, smtp, cards, bepusdt: b, epay: ep, deposits, currencies: cu } = st;
   const GATEWAY_NAME = GATEWAY;
   const onGateways = cu.gateways ?? [];
   const gwPill = (name) => (onGateways.some((g) => g.name === name) ? pill(['已开放充值', 'ok']) : deposits.gateway === 'mock' ? pill(['未启用（开发环境用模拟支付）', 'warn']) : pill(['未启用', 'warn']));
@@ -1242,6 +1243,20 @@ async function settingsPage(root, _p, stale) {
   root.innerHTML = String(html`
     <div class="page-head"><div><h1>系统设置</h1><p class="sub muted small">保存前需要二次验证；密码和令牌加密存储，保存后不再显示。</p></div></div>
     <div class="stack">
+      <form class="panel panel-pad form" data-branding>
+        <h2>站点</h2>
+        <p class="small muted">显示在浏览器标签页、页面左上角、邮件标题、身份验证器和支付说明里。</p>
+        <label class="field"><span>站点名称</span><input class="input" name="siteName" maxlength="40" value="${br.siteName}" placeholder="${br.defaultName}（留空使用环境变量 APP_NAME）"></label>
+        <div class="field"><span>站点图标</span>
+          <div class="row wrap">
+            <span class="icon-preview"><img data-icon-preview src="${br.iconUrl}" alt="站点图标"></span>
+            <label class="btn">${raw(icons.plus)}选择图片<input type="file" name="icon" accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/x-icon,.ico,.svg" hidden></label>
+            ${br.hasIcon ? html`<button class="btn ghost danger" type="button" data-icon-remove>恢复默认图标</button>` : ''}
+          </div>
+          <small class="muted" data-icon-note>${br.hasIcon ? `当前：${ICON_TYPE[br.iconMime] ?? br.iconMime}，${Math.ceil(br.iconSize / 1024)} KB` : '当前使用默认图标'}。支持 PNG、JPG、GIF、WebP、ICO、SVG，不超过 256 KB，建议正方形、至少 64×64。</small></div>
+        <div class="row wrap"><button class="btn primary" type="submit">保存</button>${br.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(br.updatedAt)}</span>` : ''}</div>
+      </form>
+
       <form class="panel panel-pad form" data-smtp>
         <div class="row between"><h2>邮件发送（SMTP）</h2>${pill(SMTP_SOURCE[smtp.activeSource])}</div>
         <p class="small muted">用于邮箱验证、找回密码、安全验证码。启用后优先于环境变量 SMTP_URL。</p>
@@ -1348,6 +1363,44 @@ async function settingsPage(root, _p, stale) {
       if (r) { toast('已保存', 'success'); rerender(); }
     });
   };
+  const brf = $('[data-branding]', root);
+  let iconChange; // undefined = keep, null = remove, base64 = new file
+  brf.icon.addEventListener('change', () => {
+    const file = brf.icon.files?.[0];
+    if (!file) return;
+    if (file.size > 256 * 1024) { brf.icon.value = ''; return toast('图标不能超过 256 KB', 'error'); }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      iconChange = url.slice(url.indexOf(',') + 1);
+      $('[data-icon-preview]', brf).src = url;
+      $('[data-icon-note]', brf).textContent = `待保存：${file.name}，${Math.ceil(file.size / 1024)} KB`;
+    };
+    reader.readAsDataURL(file);
+  });
+  $('[data-icon-remove]', brf)?.addEventListener('click', () => {
+    iconChange = null;
+    brf.icon.value = '';
+    $('[data-icon-preview]', brf).src = '/assets/favicon.svg';
+    $('[data-icon-note]', brf).textContent = '保存后恢复默认图标';
+  });
+  brf.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const body = { siteName: brf.siteName.value.trim(), ...(iconChange !== undefined ? { icon: iconChange } : {}) };
+    withBusy($('button[type=submit]', brf), async () => {
+      const r = await guarded(() => adminApi('POST', '/settings/branding', body));
+      if (!r) return;
+      toast('已保存', 'success');
+      // Show the new name and icon right away in this tab (other open pages pick them up on reload).
+      site.name = r.branding.name;
+      site.icon = r.branding.hasIcon ? r.branding.iconUrl : '';
+      document.title = document.title.replace(/^[^·]*?(?=\s·\s|$)/, site.name);
+      $('link[rel="icon"]')?.setAttribute('href', r.branding.iconUrl);
+      brand = brandHtml(icons.settings, ' 管理后台');
+      for (const el of $('.brand')) el.outerHTML = String(brand);
+      rerender();
+    }).catch((ex) => toast(ex.message, 'error'));
+  });
   const sf = $('[data-smtp]', root);
   sf.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1440,7 +1493,7 @@ async function emailsPage(root, _p, stale) {
 
 const ACTION = {
   'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
-  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片', 'coupon.create': '新建优惠券', 'coupon.update': '修改优惠券', 'coupon.enable': '启用优惠券', 'coupon.disable': '停用优惠券', 'user.referral': '修改分佣设置',
+  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片', 'coupon.create': '新建优惠券', 'coupon.update': '修改优惠券', 'coupon.enable': '启用优惠券', 'coupon.disable': '停用优惠券', 'user.referral': '修改分佣设置', 'settings.branding': '修改站点名称 / 图标',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
   'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.epay': '修改易支付', 'settings.currencies': '修改币种',

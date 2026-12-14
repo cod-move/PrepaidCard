@@ -19,6 +19,7 @@ import { AdminService } from './services/admin.ts';
 import { DepositService } from './services/deposits.ts';
 import { SettingsService } from './services/settings.ts';
 import { AuthService } from './services/auth.ts';
+import { BrandingService } from './services/branding.ts';
 import { FeeService } from './services/fees.ts';
 import { Mailer } from './services/mailer.ts';
 import { TokenService } from './services/tokens.ts';
@@ -54,6 +55,7 @@ export interface Services {
   deposits: DepositService;
   coupons: CouponService;
   referrals: ReferralService;
+  branding: BrandingService;
 }
 
 export interface ServiceOptions {
@@ -94,6 +96,8 @@ export async function buildServices(db: Db, providers: ProviderRegistry, logger?
   await settings.init();
   const channels = new ChannelService(db, box, providers, settings, { devTools: o.enableDevTools, dataDir: o.dataDir, publicBaseUrl: o.publicBaseUrl });
   await channels.init();
+  const branding = new BrandingService(settings, o.appName);
+  const appName = () => branding.name();
   const fees = new FeeService(db);
   const users = new UserService(db);
   const wallet = new WalletService(db, fees);
@@ -122,7 +126,7 @@ export async function buildServices(db: Db, providers: ProviderRegistry, logger?
   const mailer = new Mailer(db, { smtpUrl: o.smtpUrl, from: o.mailFrom, logger, settings });
   const auth = new AuthService({
     db, users, tokens: new TokenService(db), mailer, box, limiter: new RateLimiter(),
-    publicBaseUrl: o.publicBaseUrl, appName: o.appName, devOutbox: o.enableDevTools,
+    publicBaseUrl: o.publicBaseUrl, appName, devOutbox: o.enableDevTools,
   });
   const devtools = new DevToolsService(providers, cards, transactions, wallet);
   const admin = new AdminService(db, wallet);
@@ -135,8 +139,8 @@ export async function buildServices(db: Db, providers: ProviderRegistry, logger?
   // Top-up currencies: the platform setting; before it was first saved, the ones picked in the BEpusdt settings.
   const depositCurrencies = () =>
     !settings.updatedAt('currencies') && settings.updatedAt('bepusdt') ? settings.get('bepusdt').currencies : settings.get('currencies').deposit;
-  const deposits = new DepositService(db, wallet, { gateways, fees, currencies: depositCurrencies, publicBaseUrl: o.publicBaseUrl, appName: o.appName, logger });
-  return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits, coupons, referrals };
+  const deposits = new DepositService(db, wallet, { gateways, fees, currencies: depositCurrencies, publicBaseUrl: o.publicBaseUrl, appName, logger });
+  return { db, providers, users, auth, devtools, wallet, cardholders, kyc, channels, cards, transactions, webhooks, fees, mailer, admin, settings, deposits, coupons, referrals, branding };
 }
 
 export async function buildApp(config: Config, providers = buildProviders(config)) {

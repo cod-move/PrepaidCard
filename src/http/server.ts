@@ -154,7 +154,17 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
     app.register(async (scope) => registerAppRoutes(scope, services, web), { prefix: '/app/api' });
     app.register(async (scope) => registerAdminRoutes(scope, services), { prefix: '/admin/api' });
     // Pages and /v/<hash>/… (cache-busted scripts); everything else below is revalidated on every load.
-    registerVersionedAssets(app, PUBLIC_DIR);
+    // Site icon uploaded in the admin console (the URL carries its version, so it can be cached).
+    app.get('/site-icon', async (_req, reply) => {
+      const icon = services.branding.icon();
+      if (!icon) return reply.header('Cache-Control', 'no-cache').sendFile('assets/favicon.svg');
+      // An uploaded SVG could carry script: never let it run, even when opened directly.
+      reply.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.header('Cache-Control', 'public, max-age=86400');
+      return reply.type(icon.mime).send(icon.data);
+    });
+    registerVersionedAssets(app, PUBLIC_DIR, () => ({ name: services.branding.name(), iconUrl: services.branding.iconUrl(), custom: Boolean(services.branding.icon()) }));
     app.register(fastifyStatic, {
       root: PUBLIC_DIR, prefix: '/', index: false, cacheControl: false,
     });

@@ -475,6 +475,7 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
 
   // ---------- system settings ----------
   const settingsView = async () => ({
+    branding: s.branding.view(),
     smtp: { ...s.settings.view('smtp'), activeSource: s.mailer.source },
     cards: s.settings.view('cards'),
     bepusdt: { ...s.settings.view('bepusdt'), notifyUrl: s.deposits.notifyUrl('bepusdt') },
@@ -500,12 +501,23 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     elevated(req);
     const { to } = z.object({ to: z.email('请输入有效的邮箱') }).parse(req.body);
     try {
-      await s.mailer.sendTest(to, 'VCard');
+      await s.mailer.sendTest(to, s.branding.name());
     } catch (err) {
       throw new AppError(424, 'smtp_failed', `发送失败：${err instanceof Error ? err.message : String(err)}`);
     }
     await audit(req, 'settings.smtp_test', { type: 'settings', id: 'smtp' }, { to });
     return { ok: true };
+  });
+  // Site name and icon. icon: base64 file to replace, null to remove, omitted to keep.
+  app.post('/settings/branding', { bodyLimit: 512 * 1024 }, async (req) => {
+    elevated(req);
+    const body = z.object({
+      siteName: z.string().trim().max(40, '站点名称最多 40 个字'),
+      icon: z.string().max(400_000, '图标文件太大').regex(/^[A-Za-z0-9+/]*={0,2}$/, '图标数据无效').nullable().optional(),
+    }).parse(req.body);
+    const changed = await s.branding.save(body, admin(req).id);
+    await audit(req, 'settings.branding', { type: 'settings', id: 'branding' }, changed);
+    return settingsView();
   });
   app.post('/settings/cards', async (req) => {
     elevated(req);

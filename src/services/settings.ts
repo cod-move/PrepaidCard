@@ -116,10 +116,19 @@ export const currencySettingsSchema = z.object({
 });
 export type CurrencySettings = z.output<typeof currencySettingsSchema>;
 
-const SCHEMAS = { smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, epay: epaySchema, channels: channelSettingsSchema, currencies: currencySettingsSchema } as const;
+export const brandingSchema = z.object({
+  /** Shown as the site's name; '' = APP_NAME from the environment. */
+  siteName: z.string().trim().max(40).default(''),
+  /** Uploaded favicon / logo (base64, checked by BrandingService); '' = the built-in icon. */
+  iconMime: z.string().max(40).default(''),
+  iconData: z.string().max(400_000).default(''),
+  iconUpdatedAt: z.string().max(40).default(''),
+});
+
+const SCHEMAS = { branding: brandingSchema, smtp: smtpSchema, cards: cardLimitSchema, bepusdt: bepusdtSchema, epay: epaySchema, channels: channelSettingsSchema, currencies: currencySettingsSchema } as const;
 type Key = keyof typeof SCHEMAS;
 type ValueOf<K extends Key> = z.output<(typeof SCHEMAS)[K]>;
-const SECRET_FIELDS: Record<Key, string[]> = { smtp: ['password'], cards: [], bepusdt: ['token'], epay: ['key'], channels: [], currencies: [] };
+const SECRET_FIELDS: Record<Key, string[]> = { branding: [], smtp: ['password'], cards: [], bepusdt: ['token'], epay: ['key'], channels: [], currencies: [] };
 
 export class SettingsService {
   private readonly db: Db;

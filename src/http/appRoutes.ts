@@ -63,9 +63,18 @@ const pricingFor = (s: Services, userId: string, cur: string) => {
       regular: productAllows(product, 'regular'),
       singleUse: productAllows(product, 'singleUse') && s.providers.singleUse(channel),
       ranges: { regular: s.cards.amountRange(product, 'regular'), singleUse: s.cards.amountRange(product, 'singleUse') },
+      // The channel only issues real-name (INDIVIDUAL) cards.
+      requireKyc: s.cardholders.policyOf(channel) === 'INDIVIDUAL',
     };
   };
-  return { ...p, defaults: kinds(null), products: p.products.map((prod) => ({ ...prod, ...kinds(s.fees.getProduct(prod.id)) })) };
+  return {
+    ...p,
+    defaults: kinds(null),
+    products: p.products.map((prod) => {
+      const k = kinds(s.fees.getProduct(prod.id));
+      return { ...prod, ...k, requireKyc: prod.requireKyc || k.requireKyc };
+    }),
+  };
 };
 
 const credentials = z.object({

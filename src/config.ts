@@ -35,6 +35,8 @@ const schema = z
     AIRWALLEX_CARD_DETAILS: z.enum(['iframe', 'api']).default('iframe'),
     AIRWALLEX_PCI_IFRAME_ORIGIN: z.url().default('https://airwallex.com'),
     AIRWALLEX_PROGRAM_PURPOSE: z.enum(['COMMERCIAL', 'CONSUMER']).default('COMMERCIAL'),
+    // AUTO: DELEGATE before platform KYC, INDIVIDUAL after; DELEGATE / INDIVIDUAL: always that type.
+    AIRWALLEX_CARDHOLDER_TYPE: z.enum(['AUTO', 'DELEGATE', 'INDIVIDUAL']).default('AUTO'),
   })
   .transform((env) => ({
     port: env.PORT,
@@ -61,6 +63,7 @@ const schema = z
             onBehalfOf: env.AIRWALLEX_ON_BEHALF_OF || undefined,
             webhookSecret: env.AIRWALLEX_WEBHOOK_SECRET ?? '',
             programPurpose: env.AIRWALLEX_PROGRAM_PURPOSE,
+            cardholderPolicy: env.AIRWALLEX_CARDHOLDER_TYPE,
             cardDetails: env.AIRWALLEX_CARD_DETAILS,
             pciIframeOrigin: env.AIRWALLEX_PCI_IFRAME_ORIGIN,
             remoteAuthSecret: env.AIRWALLEX_REMOTE_AUTH_SECRET || undefined,

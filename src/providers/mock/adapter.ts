@@ -25,6 +25,7 @@ import {
   type UpdateCardInput,
   type UpdateCardholderInput,
   type WebhookRequest,
+  type CardholderPolicy,
 } from '../types.ts';
 
 interface MockCard extends ProviderCard {
@@ -45,6 +46,8 @@ export interface MockAdapterOptions {
    * so the web app's iframe flow can be exercised without Airwallex.
    */
   secureFrame?: boolean;
+  /** Cardholder type for this channel's users (default AUTO). */
+  cardholderPolicy?: CardholderPolicy;
 }
 
 const FRAME_TOKEN_TTL_MS = 60_000;
@@ -63,6 +66,7 @@ export class MockAdapter implements CardIssuingProvider {
   readonly spent = new Map<string, number>();
   readonly remoteAuth: RemoteAuthHandler;
   readonly supportsSingleUse = true;
+  readonly cardholderPolicy: CardholderPolicy;
   readonly createCardDetailsFrame?: (id: string, opts: { lang?: string }) => Promise<CardDetailsFrame>;
   readonly frameOrigins?: readonly string[];
   private readonly frameTokens = new Map<string, { cardId: string; expiresAt: number }>();
@@ -70,6 +74,7 @@ export class MockAdapter implements CardIssuingProvider {
   constructor(opts: MockAdapterOptions = {}) {
     this.opts = opts;
     this.name = opts.name ?? 'mock';
+    this.cardholderPolicy = opts.cardholderPolicy ?? 'AUTO';
     this.load();
     if (opts.secureFrame) {
       this.frameOrigins = ["'self'"];

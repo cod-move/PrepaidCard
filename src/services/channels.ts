@@ -11,7 +11,7 @@ import { AppError, conflict, notFound } from '../errors.ts';
 import { AirwallexAdapter } from '../providers/airwallex/adapter.ts';
 import { MockAdapter } from '../providers/mock/adapter.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import type { CardIssuingProvider } from '../providers/types.ts';
+import { CARDHOLDER_POLICIES, type CardholderPolicy, type CardIssuingProvider } from '../providers/types.ts';
 import type { SecretBox } from '../security/secretBox.ts';
 import type { SettingsService } from './settings.ts';
 
@@ -34,6 +34,7 @@ export const airwallexChannelSchema = z.object({
   remoteAuthSecret: secret.optional(),
   cardDetails: z.enum(['iframe', 'api']).default('iframe'),
   programPurpose: z.enum(['COMMERCIAL', 'CONSUMER']).default('COMMERCIAL'),
+  cardholderPolicy: z.enum(CARDHOLDER_POLICIES).default('AUTO'),
 });
 type AirwallexChannelConfig = z.output<typeof airwallexChannelSchema>;
 const AIRWALLEX_SECRETS = ['apiKey', 'webhookSecret', 'remoteAuthSecret'] as const;
@@ -58,6 +59,8 @@ export interface ChannelView {
   capabilities: { walletCards: boolean; secureIframe: boolean; singleUse: boolean };
   /** The adapter can issue single-use cards at all (the admin switch is only offered then). */
   singleUseSupported: boolean;
+  /** Cardholder type the channel creates (env channels included). */
+  cardholderPolicy: CardholderPolicy;
   webhookUrl: string;
   remoteAuthUrl: string;
   /** Non-secret config + has<Secret> flags (admin channels only). */
@@ -255,6 +258,7 @@ export class ChannelService {
         remoteAuthSecret: c.remoteAuthSecret || undefined,
         cardDetails: c.cardDetails,
         programPurpose: c.programPurpose,
+        cardholderPolicy: c.cardholderPolicy,
       });
     }
     throw new AppError(400, 'unknown_channel_type', `不支持的渠道类型：${String(type)}`);
@@ -301,6 +305,7 @@ export class ChannelService {
       error: this.buildErrors.get(name) ?? (p ? null : '渠道未加载'),
       capabilities: { walletCards: Boolean(p?.remoteAuth), secureIframe: Boolean(p?.createCardDetailsFrame), singleUse: this.registry.singleUse(name) },
       singleUseSupported: p?.supportsSingleUse === true,
+      cardholderPolicy: p?.cardholderPolicy ?? 'AUTO',
       webhookUrl: `${this.opts.publicBaseUrl ?? ''}/webhooks/${name}`,
       remoteAuthUrl: `${this.opts.publicBaseUrl ?? ''}/remote-auth/${name}`,
       config,

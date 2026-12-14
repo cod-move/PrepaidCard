@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { CardholderStatus, CardholderType } from '../domain/types.ts';
 import { nowIso, type Db } from '../db/database.ts';
-import { conflict, notFound } from '../errors.ts';
+import { AppError, conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import type { CardholderIdentity, CreateCardholderInput, IssuerRequest, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
+import type { CardholderIdentity, CardholderPolicy, CreateCardholderInput, IssuerRequest, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
 import type { KycIdentity } from './kyc.ts';
 import type { UserService } from './users.ts';
 
@@ -62,7 +62,8 @@ const toCardholder = (r: Row): Cardholder => ({
  *   DISABLED         the issuer disabled the cardholder
  */
 export interface IssuerVerification {
-  status: 'NOT_STARTED' | 'REVIEW' | 'ACTION_REQUIRED' | 'READY' | 'FAILED' | 'DISABLED';
+  /** NOT_REQUIRED: the default channel only issues non-personalized (DELEGATE) cards. */
+  status: 'NOT_STARTED' | 'NOT_REQUIRED' | 'REVIEW' | 'ACTION_REQUIRED' | 'READY' | 'FAILED' | 'DISABLED';
   provider: string;
   /** Open liveness check link, when the issuer asked for one. */
   liveness?: { url: string; status: string; expiresAt?: string };
@@ -92,6 +93,7 @@ export class CardholderService {
   /** Local view only (no upstream call). */
   issuerState(userId: string): IssuerVerification {
     const provider = this.providers.defaultNameOf();
+    if (this.policyOf(provider) === 'DELEGATE') return { status: 'NOT_REQUIRED', provider };
     const ch = this.active(userId);
     if (!ch) return { status: 'NOT_STARTED', provider };
     if (ch.status === 'DISABLED') return { status: 'DISABLED', provider };
@@ -131,7 +133,7 @@ export class CardholderService {
     const identity = this.identityOf(userId);
     if (!identity) return [];
     const out: { cardholder?: Cardholder; error?: string }[] = [];
-    if (!this.active(userId)) {
+    if (!this.active(userId) && this.policyOf() !== 'DELEGATE') {
       try {
         out.push({ cardholder: await this.create(userId, { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) }) });
       } catch (err) {
@@ -139,6 +141,12 @@ export class CardholderService {
       }
     }
     return [...out, ...(await this.syncIdentity(userId))];
+  }
+
+  /** Cardholder type a channel creates (default: the default channel). */
+  policyOf(channel?: string): CardholderPolicy {
+    const name = channel ?? this.providers.defaultNameOf();
+    return (this.providers.has(name) && this.providers.get(name).cardholderPolicy) || 'AUTO';
   }
 
   /** One live cardholder per (user, provider). KYC data is forwarded upstream and not stored here. */
@@ -183,6 +191,7 @@ export class CardholderService {
   /**
    * Cardholder used for issuing on the default channel, created on demand: INDIVIDUAL from the
    * platform-approved identity when the user passed KYC, otherwise a non-personalized DELEGATE (no KYC).
+   * The channel's cardholder policy can pin the type: DELEGATE only, or INDIVIDUAL only (KYC first).
    */
   async ensureForUser(userId: string, email: string, channel?: string): Promise<Cardholder> {
     const ch = await this.issuingHolder(userId, email, channel);
@@ -193,12 +202,14 @@ export class CardholderService {
   }
 
   private async issuingHolder(userId: string, email: string, channel?: string): Promise<Cardholder> {
+    const policy = this.policyOf(channel);
     const existing = this.active(userId, channel);
     const identity = this.identityOf(userId);
+    if (policy === 'INDIVIDUAL' && !identity) throw new AppError(403, 'kyc_required', '该发卡渠道只开实名卡，请先完成实名认证');
     if (!existing) {
-      return this.create(userId, identity ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
+      return this.create(userId, identity && policy !== 'DELEGATE' ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
     }
-    if (existing.type !== 'DELEGATE' || !identity || existing.status === 'DISABLED') return existing;
+    if (policy === 'DELEGATE' || existing.type !== 'DELEGATE' || !identity || existing.status === 'DISABLED') return existing;
     // A real-name user still on a non-personalized cardholder: get the upgrade done (or its latest
     // state: the webhook may not have arrived) instead of issuing another non-personalized card.
     let ch = existing;
@@ -214,6 +225,7 @@ export class CardholderService {
 
   /**
    * Push the platform-approved identity to every live DELEGATE cardholder of the user, on every channel
+   * except those pinned to DELEGATE
    * (the upstream keeps it DELEGATE, and usable, until its own check passes; cards already issued keep
    * their non-personalized form). Channels without a cardholder get an INDIVIDUAL one on first issue.
    * Failures are recorded per cardholder and returned, never thrown, so one channel cannot block another.
@@ -223,7 +235,7 @@ export class CardholderService {
     if (!identity) return [];
     const out: { cardholder: Cardholder; error?: string }[] = [];
     for (const ch of this.listByUser(userId)) {
-      if (ch.type !== 'DELEGATE' || ch.status === 'DELETED' || ch.status === 'DISABLED') continue;
+      if (ch.type !== 'DELEGATE' || ch.status === 'DELETED' || ch.status === 'DISABLED' || this.policyOf(ch.provider) === 'DELEGATE') continue;
       try {
         const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...toProviderIdentity(identity), type: 'INDIVIDUAL' });
         this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);

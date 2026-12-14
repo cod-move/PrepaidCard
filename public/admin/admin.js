@@ -341,6 +341,12 @@ async function userDetailPage(root, [id], stale) {
 const KYC = { PENDING: ['待审核', 'warn'], APPROVED: ['已通过', 'ok'], REJECTED: ['已驳回', 'bad'], REVOKED: ['已撤销', ''] };
 const ID_TYPE = { PASSPORT: '护照', ID_CARD: '身份证', DRIVERS_LICENSE: '驾照' };
 const DOC_KIND = { ID_FRONT: '证件正面', ID_BACK: '证件背面', SELFIE: '手持证件自拍', PROOF_OF_ADDRESS: '地址证明' };
+/** Channel cardholder policy: [label, help]. */
+const HOLDER_POLICY = {
+  AUTO: ['自动（未实名开 DELEGATE 不记名卡，实名后开 INDIVIDUAL 实名卡）', '未实名用户开不记名卡；平台实名通过后，身份同步到渠道（DELEGATE 升级为 INDIVIDUAL），之后新开实名卡。'],
+  DELEGATE: ['只开 DELEGATE 不记名卡', '所有用户都开不记名卡，不需要实名，也不会把实名身份同步到这个渠道。'],
+  INDIVIDUAL: ['只开 INDIVIDUAL 实名卡', '用户必须先通过平台实名认证才能在这个渠道开卡；持卡人用实名身份创建，还要通过发卡机构核验。'],
+};
 const holderText = (c) => html`<span class="code-chip">${c.provider}</span> ${c.type === 'INDIVIDUAL' ? '实名' : '不记名'}${c.type === 'DELEGATE' && c.upgradeRequestedAt ? '（升级审核中）' : ''} · ${c.status}${c.syncError ? html` <span class="small bad-text" title="${c.syncError}">同步失败</span>` : ''}`;
 function syncToast(sync) {
   const failed = sync.filter((r) => r.error);
@@ -545,6 +551,7 @@ async function channelsPage(root, _p, stale) {
         </div>
         ${c.error ? html`<div class="banner danger small">${raw(icons.alert)}<div class="grow">${c.error}</div></div>` : ''}
         <dl class="kv">
+          <div><dt>持卡人类型</dt><dd>${HOLDER_POLICY[c.cardholderPolicy]?.[0] ?? c.cardholderPolicy}</dd></div>
           <div><dt>能力</dt><dd>${c.capabilities.walletCards ? '实时授权（支持钱包扣款卡）' : '仅预存额度卡'} · ${c.capabilities.secureIframe ? '安全 iframe 查看卡号' : '直接返回卡号'} · ${c.capabilities.singleUse ? '支持一次性卡' : c.singleUseSupported ? '一次性卡已关闭' : '不支持一次性卡'}</dd></div>
           ${c.type === 'airwallex' && c.config ? html`<div><dt>环境</dt><dd>${c.config.environment === 'production' ? pill(['生产', 'warn']) : pill(['沙箱', 'info'])} <span class="mono small">${c.config.clientId}</span></dd></div>` : ''}
           <div><dt>使用情况</dt><dd>${c.usage.products} 个卡产品 · ${c.usage.cardholders} 个持卡人 · ${c.usage.cards} 张卡</dd></div>
@@ -633,6 +640,9 @@ function openChannelSheet(c, creatableTypes) {
             <option value="COMMERCIAL" ${cfg.programPurpose !== 'CONSUMER' ? 'selected' : ''}>COMMERCIAL</option>
             <option value="CONSUMER" ${cfg.programPurpose === 'CONSUMER' ? 'selected' : ''}>CONSUMER</option></select></label>
         </div>
+        <label class="field"><span>持卡人类型</span><select class="input" name="cardholderPolicy">
+          ${Object.entries(HOLDER_POLICY).map(([v, [label]]) => html`<option value="${v}" ${(cfg.cardholderPolicy ?? 'AUTO') === v ? 'selected' : ''}>${label}</option>`)}</select></label>
+        <p class="small muted" data-policy-help></p>
         <div class="fields-2">
           <label class="field"><span>API 版本（可选）</span><input class="input mono" name="apiVersion" value="${cfg.apiVersion ?? ''}" placeholder="YYYY-MM-DD"></label>
           <label class="field"><span>x-on-behalf-of（可选）</span><input class="input mono" name="onBehalfOf" value="${cfg.onBehalfOf ?? ''}" placeholder="子账户 ID"></label>
@@ -649,6 +659,9 @@ function openChannelSheet(c, creatableTypes) {
       };
       form.type.addEventListener('change', sync);
       sync();
+      const help = () => { $('[data-policy-help]', dlg).textContent = HOLDER_POLICY[form.cardholderPolicy.value]?.[1] ?? ''; };
+      form.cardholderPolicy?.addEventListener('change', help);
+      if (form.cardholderPolicy) help();
     },
     async onSubmit(form) {
       const type = form.type.value;
@@ -661,7 +674,7 @@ function openChannelSheet(c, creatableTypes) {
           environment: form.environment.value, clientId: form.clientId.value.trim(),
           apiKey: form.apiKey.value.trim() || undefined, webhookSecret: form.webhookSecret.value.trim() || undefined,
           remoteAuthSecret: form.remoteAuthSecret.value.trim() || undefined,
-          cardDetails: form.cardDetails.value, programPurpose: form.programPurpose.value,
+          cardDetails: form.cardDetails.value, programPurpose: form.programPurpose.value, cardholderPolicy: form.cardholderPolicy.value,
           apiVersion: form.apiVersion.value.trim() || undefined, onBehalfOf: form.onBehalfOf.value.trim() || undefined,
         };
         if (!body.config.clientId) throw new Error('请填写 Client ID');

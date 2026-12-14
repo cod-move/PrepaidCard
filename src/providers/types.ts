@@ -29,6 +29,15 @@ export interface CardholderIdentity {
 }
 
 /**
+ * Which cardholder a channel creates for its users:
+ *   AUTO: DELEGATE until the user passes platform KYC, INDIVIDUAL after (DELEGATEs are upgraded);
+ *   DELEGATE: always DELEGATE (non-personalized cards), identities are never sent to this channel;
+ *   INDIVIDUAL: always INDIVIDUAL, so users must pass platform KYC before their first card here.
+ */
+export type CardholderPolicy = 'AUTO' | 'DELEGATE' | 'INDIVIDUAL';
+export const CARDHOLDER_POLICIES = ['AUTO', 'DELEGATE', 'INDIVIDUAL'] as const;
+
+/**
  * DELEGATE: non-personalized cards only, just an email (+ mobile for 3DS); no KYC.
  * INDIVIDUAL: real-name cardholder, identity required; cards may be personalized.
  */
@@ -192,6 +201,8 @@ export interface CardIssuingProvider {
   readonly remoteAuth?: RemoteAuthHandler;
   /** Upstream can issue single-use cards (one successful transaction, then unusable). */
   readonly supportsSingleUse?: boolean;
+  /** Cardholder type this channel creates (default AUTO). */
+  readonly cardholderPolicy?: CardholderPolicy;
 
   /** Throws WebhookVerificationError when the signature is invalid. */
   parseWebhook(req: WebhookRequest): NormalizedEvent;

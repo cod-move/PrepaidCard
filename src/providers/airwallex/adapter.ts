@@ -1,6 +1,7 @@
 import {
   ProviderError,
   type CardDetailsFrame,
+  type CardholderPolicy,
   type CardIssuingProvider,
   type CreateCardInput,
   type CreateCardholderInput,
@@ -43,6 +44,8 @@ export interface AirwallexAdapterOptions extends AirwallexClientOptions {
   webhookSecret: string;
   /** program.purpose for new cards. COMMERCIAL unless your account is approved for CONSUMER. */
   programPurpose?: AwxProgramPurpose;
+  /** Cardholder type for this channel's users (default AUTO: DELEGATE before platform KYC, INDIVIDUAL after). */
+  cardholderPolicy?: CardholderPolicy;
   /** shared_secret returned by POST /api/v1/issuing/config/update when remote_auth is initialised. */
   remoteAuthSecret?: string;
   /**
@@ -114,6 +117,7 @@ export class AirwallexAdapter implements CardIssuingProvider {
   readonly remoteAuth: AirwallexRemoteAuth | undefined;
   /** authorization_controls.allowed_transaction_count = SINGLE */
   readonly supportsSingleUse = true;
+  readonly cardholderPolicy: CardholderPolicy;
   readonly createCardDetailsFrame?: (id: string, opts: { lang?: string }) => Promise<CardDetailsFrame>;
   readonly frameOrigins?: readonly string[];
   private readonly cardDetails: 'iframe' | 'api';
@@ -124,6 +128,7 @@ export class AirwallexAdapter implements CardIssuingProvider {
     this.client = new AirwallexClient(opts);
     this.webhookSecret = opts.webhookSecret;
     this.programPurpose = opts.programPurpose ?? 'COMMERCIAL';
+    this.cardholderPolicy = opts.cardholderPolicy ?? 'AUTO';
     this.cardDetails = opts.cardDetails ?? 'iframe';
     this.pciIframeOrigin = (opts.pciIframeOrigin ?? AIRWALLEX_PCI_IFRAME_ORIGIN).replace(/\/+$/, '');
     if (this.cardDetails === 'iframe') {

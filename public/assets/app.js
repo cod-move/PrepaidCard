@@ -244,7 +244,7 @@ function kycBanner(ch) {
 /** Platform-approved identity the issuer has not verified yet: what is going on, and what the user can do. */
 function issuerBanner(k) {
   const v = k?.status === 'APPROVED' ? k.issuer : null;
-  if (!v || v.status === 'READY' || v.status === 'NOT_STARTED') return '';
+  if (!v || v.status === 'READY' || v.status === 'NOT_STARTED' || v.status === 'NOT_REQUIRED') return '';
   const refresh = html`<button class="btn sm" data-kyc-refresh>${raw(icons.refresh)}刷新状态</button>`;
   if (v.status === 'ACTION_REQUIRED') {
     const more = v.questions?.length ? html`<div class="small">发卡机构还要求补充：${v.questions.join('、')}，请联系客服处理。</div>` : '';
@@ -588,7 +588,7 @@ async function profilePage(root, _p, stale) {
       <div class="panel panel-pad">
         <div class="row between"><h2>实名认证</h2>${pill(realNameState(me.kyc))}</div>
         ${me.kyc.status === 'APPROVED'
-          ? html`<p class="muted small">${me.kyc.fullName} · ${me.kyc.issuer?.status === 'READY' || me.kyc.issuer?.status === 'NOT_STARTED' ? '之后新开的卡为实名卡，已开的卡保持原样。' : '平台审核已通过，还需发卡机构核验通过后才能开实名卡。'}</p>${issuerBanner(me.kyc)}`
+          ? html`<p class="muted small">${me.kyc.fullName} · ${me.kyc.issuer?.status === 'NOT_REQUIRED' ? '当前发卡渠道只开不记名卡。' : me.kyc.issuer?.status === 'READY' || me.kyc.issuer?.status === 'NOT_STARTED' ? '之后新开的卡为实名卡，已开的卡保持原样。' : '平台审核已通过，还需发卡机构核验通过后才能开实名卡。'}</p>${issuerBanner(me.kyc)}`
           : me.kyc.status === 'PENDING'
             ? html`<p class="muted small">资料已于 ${fmtDate(me.kyc.submittedAt)} 提交，通常 1 个工作日内审核完成。审核期间可正常开卡和用卡（不记名卡）。</p>
                 <button class="btn" data-kyc-refresh>${raw(icons.refresh)}刷新状态</button>`
@@ -848,7 +848,7 @@ function openIssueSheet() {
         kycRequiredDialog(product?.name ?? '该卡产品', () => dlg.close());
         return new Error('');
       };
-      if (product?.requireKyc && state.me.kyc.status !== 'APPROVED') throw kycBlock();
+      if ((product ?? pricing?.defaults)?.requireKyc && state.me.kyc.status !== 'APPROVED') throw kycBlock();
       const kind = form.singleUse.checked ? 'singleUse' : 'regular';
       if (full(kind)) throw new Error(`${kind === 'singleUse' ? '一次性卡' : '普通卡'}已达上限（${quota[kind].max} 张），请先注销不用的卡`);
       const range = (product ?? pricing?.defaults)?.ranges[kind];

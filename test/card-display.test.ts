@@ -16,9 +16,9 @@ let app: FastifyInstance;
 let services: Services;
 let mock: MockAdapter;
 
-function setup(secureFrame: boolean, initialCardholderStatus?: 'PENDING') {
+function setup(secureFrame: boolean, initialCardholderStatus?: 'PENDING', cardholderPolicy?: 'AUTO' | 'DELEGATE' | 'INDIVIDUAL') {
   const db = openDatabase(':memory:');
-  mock = new MockAdapter({ secureFrame, initialCardholderStatus });
+  mock = new MockAdapter({ secureFrame, initialCardholderStatus, cardholderPolicy });
   app = buildServer({
     apiKey: 'k'.repeat(16),
     logger: false,
@@ -390,6 +390,62 @@ describe('non-personalized by default, platform-level real-name verification', (
     const ok = await c('POST', '/cards', { currency: 'USD', amount: 1_000 });
     assert.equal(ok.statusCode, 201, ok.body);
     assert.equal(personalizedOf(ok.json().id), true);
+  });
+});
+
+describe('channel cardholder policy', () => {
+  async function approvedUser() {
+    const u = await signedUp();
+    assert.equal((await u.c('POST', '/kyc', kycBody())).statusCode, 201);
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const approved = (await a('POST', `/admin/api/kyc/${id}/approve`)).json();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    return { ...u, sync: approved.sync as unknown[] };
+  }
+
+  it('DELEGATE: real-name users still get non-personalized cards, and no identity goes upstream', async () => {
+    setup(true, undefined, 'DELEGATE');
+    const plain = await signedUp();
+    await plain.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    assert.equal((await plain.c('POST', '/cards', { currency: 'USD', amount: 1_000 })).statusCode, 201);
+    assert.equal((await plain.c('GET', '/me')).json().cardholder.type, 'DELEGATE');
+
+    const { c, sync } = await approvedUser();
+    assert.equal(sync.length, 0, 'approval creates nothing on a DELEGATE-only channel');
+    assert.equal((await c('GET', '/me')).json().kyc.issuer.status, 'NOT_REQUIRED');
+    const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal((await c('GET', '/me')).json().cardholder.type, 'DELEGATE');
+    assert.equal(personalizedOf(card.id), false);
+    // A later re-sync leaves the DELEGATE alone.
+    const id = (services.db.prepare('SELECT user_id FROM cardholders WHERE id = ?').get((await c('GET', '/me')).json().cardholder.id) as { user_id: string }).user_id;
+    assert.deepEqual(await services.cardholders.syncIdentity(id), []);
+  });
+
+  it('INDIVIDUAL: platform KYC is required before the first card', async () => {
+    setup(true, undefined, 'INDIVIDUAL');
+    const plain = await signedUp();
+    await plain.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    assert.equal((await plain.c('GET', '/pricing?currency=USD')).json().defaults.requireKyc, true);
+    const denied = await plain.c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().error.code, 'kyc_required');
+    assert.equal((await plain.c('GET', '/me')).json().cardholder, null, 'no DELEGATE created');
+
+    const { c, sync } = await approvedUser();
+    assert.equal(sync.length, 1);
+    const card = (await c('POST', '/cards', { currency: 'USD', amount: 1_000 })).json();
+    assert.equal((await c('GET', '/me')).json().cardholder.type, 'INDIVIDUAL');
+    assert.equal(personalizedOf(card.id), true);
+  });
+
+  it('is part of an admin Airwallex channel config', () => {
+    const ch = services.channels.create({ name: 'awx-two', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', cardholderPolicy: 'INDIVIDUAL' } });
+    assert.equal(ch.cardholderPolicy, 'INDIVIDUAL');
+    assert.equal(ch.config?.cardholderPolicy, 'INDIVIDUAL');
+    assert.equal(services.cardholders.policyOf('awx-two'), 'INDIVIDUAL');
+    assert.equal(services.channels.get('mock').cardholderPolicy, 'AUTO');
+    assert.equal(services.channels.update('awx-two', { config: { clientId: 'c' } }).cardholderPolicy, 'AUTO', 'defaults to AUTO');
   });
 });
 

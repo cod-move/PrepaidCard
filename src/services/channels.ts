@@ -35,6 +35,9 @@ export const airwallexChannelSchema = z.object({
   cardDetails: z.enum(['iframe', 'api']).default('iframe'),
   programPurpose: z.enum(['COMMERCIAL', 'CONSUMER']).default('COMMERCIAL'),
   cardholderPolicy: z.enum(CARDHOLDER_POLICIES).default('AUTO'),
+}).refine((c) => !(c.programPurpose === 'CONSUMER' && c.cardholderPolicy === 'DELEGATE'), {
+  message: 'CONSUMER 卡只能开实名卡（is_personalized 必须为 true），不能选"只开 DELEGATE 不记名卡"',
+  path: ['cardholderPolicy'],
 });
 type AirwallexChannelConfig = z.output<typeof airwallexChannelSchema>;
 const AIRWALLEX_SECRETS = ['apiKey', 'webhookSecret', 'remoteAuthSecret'] as const;

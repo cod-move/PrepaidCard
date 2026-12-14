@@ -128,7 +128,9 @@ export class AirwallexAdapter implements CardIssuingProvider {
     this.client = new AirwallexClient(opts);
     this.webhookSecret = opts.webhookSecret;
     this.programPurpose = opts.programPurpose ?? 'COMMERCIAL';
-    this.cardholderPolicy = opts.cardholderPolicy ?? 'AUTO';
+    // CONSUMER programs only issue personalized cards ("is_personalized must be true for consumer card"),
+    // which need an INDIVIDUAL cardholder: users must pass platform KYC first, whatever was configured.
+    this.cardholderPolicy = this.programPurpose === 'CONSUMER' ? 'INDIVIDUAL' : (opts.cardholderPolicy ?? 'AUTO');
     this.cardDetails = opts.cardDetails ?? 'iframe';
     this.pciIframeOrigin = (opts.pciIframeOrigin ?? AIRWALLEX_PCI_IFRAME_ORIGIN).replace(/\/+$/, '');
     if (this.cardDetails === 'iframe') {

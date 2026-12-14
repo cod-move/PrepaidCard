@@ -447,6 +447,19 @@ describe('channel cardholder policy', () => {
     assert.equal(services.channels.get('mock').cardholderPolicy, 'AUTO');
     assert.equal(services.channels.update('awx-two', { config: { clientId: 'c' } }).cardholderPolicy, 'AUTO', 'defaults to AUTO');
   });
+
+  it('CONSUMER programs only issue personalized cards, so their channels are INDIVIDUAL-only', () => {
+    const ch = services.channels.create({ name: 'awx-consumer', type: 'airwallex', displayName: 'AWX', config: { clientId: 'c', apiKey: 'k', webhookSecret: 'w', programPurpose: 'CONSUMER' } });
+    assert.equal(ch.config?.cardholderPolicy, 'AUTO', 'stored as chosen');
+    assert.equal(ch.cardholderPolicy, 'INDIVIDUAL', 'but enforced as INDIVIDUAL');
+    assert.equal(services.cardholders.policyOf('awx-consumer'), 'INDIVIDUAL');
+    assert.throws(
+      () => services.channels.update('awx-consumer', { config: { clientId: 'c', programPurpose: 'CONSUMER', cardholderPolicy: 'DELEGATE' } }),
+      /CONSUMER/,
+    );
+    // The env channel is built the same way.
+    assert.equal(new AirwallexAdapter({ baseUrl: 'https://x', clientId: 'c', apiKey: 'k', webhookSecret: 'w', programPurpose: 'CONSUMER', cardholderPolicy: 'DELEGATE' }).cardholderPolicy, 'INDIVIDUAL');
+  });
 });
 
 describe('issuing webhooks', () => {

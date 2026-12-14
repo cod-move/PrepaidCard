@@ -659,8 +659,15 @@ function openChannelSheet(c, creatableTypes) {
       };
       form.type.addEventListener('change', sync);
       sync();
-      const help = () => { $('[data-policy-help]', dlg).textContent = HOLDER_POLICY[form.cardholderPolicy.value]?.[1] ?? ''; };
+      // CONSUMER cards must be personalized, so only real-name (INDIVIDUAL) cardholders can be used.
+      const help = () => {
+        const consumer = form.programPurpose.value === 'CONSUMER';
+        if (consumer && form.cardholderPolicy.value !== 'INDIVIDUAL') form.cardholderPolicy.value = 'INDIVIDUAL';
+        for (const o of form.cardholderPolicy.options) o.disabled = consumer && o.value !== 'INDIVIDUAL';
+        $('[data-policy-help]', dlg).textContent = (consumer ? 'CONSUMER 卡必须是实名卡（Airwallex 要求 is_personalized=true），所以只能开 INDIVIDUAL 实名卡。' : '') + (HOLDER_POLICY[form.cardholderPolicy.value]?.[1] ?? '');
+      };
       form.cardholderPolicy?.addEventListener('change', help);
+      form.programPurpose?.addEventListener('change', help);
       if (form.cardholderPolicy) help();
     },
     async onSubmit(form) {

@@ -100,6 +100,7 @@ npm run typecheck
   - `DELEGATE`：只开不记名卡，实名用户也一样，平台实名身份**不会**同步到这个渠道；默认渠道是 DELEGATE 时，用户端 `kyc.issuer.status` 为 `NOT_REQUIRED`，不显示发卡机构核验；
   - `INDIVIDUAL`：只开实名卡，用户必须先通过平台实名才能在这个渠道开卡（否则 403 `kyc_required`，`/pricing` 里对应产品和 `defaults` 的 `requireKyc` 为 true，用户端会提示去实名）；之前建的 DELEGATE 持卡人会先升级再开卡。
   - 切换只影响之后新建持卡人和开卡，已有的持卡人和卡不变。
+  - **CONSUMER 卡（`program.purpose=CONSUMER`）只能开实名卡**：Airwallex 要求 `is_personalized=true`（否则报 `is_personalized must be true for consumer card`），所以 CONSUMER 渠道一律按 `INDIVIDUAL` 处理，未实名用户需先实名；后台表单选 CONSUMER 时只能选"只开 INDIVIDUAL 实名卡"，接口也拒绝 CONSUMER + DELEGATE。
 - **实名认证在平台层完成，不绑定某个渠道**：用户在"我的 → 实名认证"填写英文姓名、生日、国籍、地址、证件信息，并上传证件照片（`POST /app/api/kyc`）：
   - 证件类型：护照（正面 + 手持自拍）、身份证 / 驾照（正面 + 背面 + 手持自拍），地址证明可选；
   - 浏览器先把照片压缩成 JPEG（最长边 1600px），顺带去掉 EXIF 里的 GPS 等信息；服务端按文件头只接受 JPG / PNG / WEBP，每张不超过 5MB；

@@ -262,7 +262,8 @@ async function userDetailPage(root, [id], stale) {
       d.cards.map((c) => html`<tr><td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}</td>
         <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${limitsCell(c)}</td>
         <td class="num">${c.issueFee ? money(c.issueFee, c.currency) : '—'}</td><td>${fmtDate(c.createdAt)}</td>
-        <td class="num">${cardIsLive(c) ? html`<button class="btn ghost sm" data-limits="${c.id}">调整额度</button>` : ''}</td></tr>`))}</div>
+        <td class="num">${cardIsLive(c) ? html`<button class="btn ghost sm" data-limits="${c.id}">调整额度</button>` : ''}
+          ${c.status === 'FAILED' ? html`<button class="btn ghost sm danger" data-card-delete="${c.id}">删除</button>` : ''}</td></tr>`))}</div>
     <div class="section-title"><h2>资金流水</h2><span class="small muted">最近 50 条</span></div>
     <div class="panel">${table(['时间', '类型', ['可用', 'num'], ['预存', 'num'], ['冻结', 'num'], '备注'],
       d.ledger.map((e) => html`<tr><td>${fmtDate(e.createdAt)}</td><td>${LEDGER[e.type] ?? e.type}</td>
@@ -300,6 +301,9 @@ async function userDetailPage(root, [id], stale) {
   en?.addEventListener('click', () => withBusy(en, async () => { await adminApi('POST', `/users/${id}/enable`); done('账户已启用'); }));
   $('[data-add-rule]', root).addEventListener('click', () => openRuleSheet(products.items, { userId: id }));
   bindLimits(root, d.cards);
+  root.querySelectorAll('[data-card-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (await deleteFailedCard(b.dataset.cardDelete)) rerender();
+  }));
   $('[data-max-cards]', root).addEventListener('click', () => openSheet({
     title: '卡片数量上限',
     submitLabel: '保存',
@@ -473,6 +477,13 @@ function limitsCell(c) {
 }
 const toInput = (minor, cur) => (minor === null ? '' : (minor / 10 ** fractionDigits(cur)).toFixed(fractionDigits(cur)));
 
+/** Delete a card that failed to issue, after confirming. Returns true when deleted. */
+async function deleteFailedCard(id) {
+  const yes = await confirmSheet({ title: '删除开卡失败的卡片', message: '这张卡没有在渠道开出来，开卡费和额度已退回用户钱包。删除后用户端和后台都不再显示，资金流水保留。', confirmLabel: '确认删除', danger: true });
+  if (!yes) return false;
+  try { await adminApi('POST', `/cards/${id}/delete`); toast('已删除', 'success'); return true; } catch (e) { toast(e.message, 'error'); return false; }
+}
+
 function bindLimits(root, cards) {
   root.querySelectorAll('[data-limits]').forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
     const c = cards.find((x) => x.id === b.dataset.limits);
@@ -536,22 +547,27 @@ async function cardsPage(root, _p, stale) {
       <button class="btn" type="submit">筛选</button></form>
     <div class="panel">${table(['用户', '卡片', '状态', '模式', ['额度', 'num'], '开卡时间', ''],
       r.items.map((c) => html`<tr><td><a href="#/users/${c.userId}">${c.userEmail}</a></td>
-        <td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}</td>
+        <td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}${c.failureReason ? html`<div class="small muted wrap" title="${c.failureReason}">${c.failureReason.slice(0, 60)}</div>` : ''}</td>
         <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${limitsCell(c)}</td>
         <td>${fmtDate(c.createdAt)}</td>
         <td class="num">${cardIsLive(c) ? html`<button class="btn ghost sm" data-limits="${c.id}">额度</button>` : ''}
           ${c.status === 'ACTIVE' ? html`<button class="btn ghost sm" data-act="freeze" data-id="${c.id}">冻结</button>` : ''}
           ${c.status === 'INACTIVE' ? html`<button class="btn ghost sm" data-act="unfreeze" data-id="${c.id}">解冻</button>` : ''}
-          ${['ACTIVE', 'INACTIVE'].includes(c.status) ? html`<button class="btn ghost sm danger" data-act="close" data-id="${c.id}">注销</button>` : ''}</td></tr>`))}
+          ${['ACTIVE', 'INACTIVE'].includes(c.status) ? html`<button class="btn ghost sm danger" data-act="close" data-id="${c.id}">注销</button>` : ''}
+          ${c.status === 'FAILED' ? html`<button class="btn ghost sm danger" data-act="delete" data-id="${c.id}" title="${c.failureReason ?? ''}">删除</button>` : ''}</td></tr>`))}
       ${pager(r.total, limit, params.offset, '/cards', params)}</div>`);
   $('[data-search]', root).addEventListener('submit', (e) => { e.preventDefault(); go(withQuery('/cards', { q: e.target.q.value.trim(), status: e.target.status.value })); });
   bindLimits(root, r.items);
   $$('[data-act]', root).forEach((b) => b.addEventListener('click', async () => {
     const act = b.dataset.act;
     if (act === 'close' && !(await confirmSheet({ title: '注销卡片', message: '注销后不可恢复，预存额度会退回用户钱包。', confirmLabel: '确认注销', danger: true }))) return;
+    if (act === 'delete') {
+      if (await deleteFailedCard(b.dataset.id)) rerender();
+      return;
+    }
     withBusy(b, async () => {
       await adminApi('POST', `/cards/${b.dataset.id}/${act}`);
-      toast({ freeze: '已冻结', unfreeze: '已解冻', close: '已注销' }[act], 'success');
+      toast({ freeze: '已冻结', unfreeze: '已解冻', close: '已注销', delete: '已删除' }[act], 'success');
       rerender();
     });
   }));
@@ -1265,7 +1281,7 @@ async function emailsPage(root, _p, stale) {
 
 const ACTION = {
   'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
-  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度',
+  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
   'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.epay': '修改易支付', 'settings.currencies': '修改币种',

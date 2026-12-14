@@ -10,6 +10,7 @@ import { openDatabase, type Db } from '../src/db/database.ts';
 import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
+import { ProviderError } from '../src/providers/types.ts';
 
 let app: FastifyInstance;
 let services: Services;
@@ -338,5 +339,37 @@ describe('admin card limits', () => {
     const uncapped = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: null, reason: '去掉上限' }));
     assert.deepEqual(uncapped.controls.limits, [{ interval: 'PER_TRANSACTION', amount: 5_000 }]);
     assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { perTransactionLimit: null, reason: 'x3' })).json().error.code, 'invalid_limit');
+  });
+});
+
+describe('deleting cards that failed to issue', () => {
+  it('only FAILED cards; hidden from user and admin, ledger kept, audited', async () => {
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const mock = services.providers.get('mock') as MockAdapter;
+    const orig = mock.createCard.bind(mock);
+    mock.createCard = async () => { throw new ProviderError({ provider: 'mock', message: 'is_personalized must be true for consumer card', httpStatus: 400, retryable: false }); };
+    assert.equal((await u.c('POST', '/cards', { currency: 'USD', amount: 3_000 })).statusCode, 424);
+    mock.createCard = orig;
+    const live = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 1_000 }), 201);
+    const failed = (await ok(u.c('GET', '/cards'))).items.find((c: any) => c.status === 'FAILED');
+    assert.ok(failed, 'user sees the failed card before deletion');
+    assert.equal(services.wallet.balances(u.id)[0]!.available, 9_000, 'failed card returned its reserve');
+
+    const a = await admin();
+    assert.equal((await u.c('POST', `/admin/cards/${failed.id}/delete`)).statusCode, 403);
+    assert.equal((await a('POST', `/admin/cards/${live.id}/delete`)).json().error.code, 'card_not_failed');
+    await ok(a('POST', `/admin/cards/${failed.id}/delete`));
+
+    assert.deepEqual((await ok(u.c('GET', '/cards'))).items.map((c: any) => c.id), [live.id]);
+    assert.equal((await u.c('GET', `/cards/${failed.id}`)).statusCode, 404);
+    assert.deepEqual((await ok(a('GET', '/admin/cards'))).items.map((c: any) => c.id), [live.id]);
+    assert.equal((await ok(a('GET', '/admin/overview'))).cards.FAILED, undefined);
+    assert.equal((await a('POST', `/admin/cards/${failed.id}/delete`)).statusCode, 404, 'already gone');
+    const ledger = db.prepare('SELECT type FROM ledger_entries WHERE card_id = ? ORDER BY created_at').all(failed.id) as Array<{ type: string }>;
+    assert.deepEqual(ledger.map((e) => e.type).sort(), ['CARD_RELEASE', 'CARD_RESERVE']);
+    const audit = db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.delete'`).all() as Array<{ detail_json: string }>;
+    assert.equal(audit.length, 1);
+    assert.match(JSON.parse(audit[0]!.detail_json).failureReason, /consumer card/);
   });
 });

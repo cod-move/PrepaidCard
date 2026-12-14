@@ -173,7 +173,7 @@ export class CardService {
 
   /** Cards of a kind that count against the per-user limit (everything not in a terminal state). */
   liveCount(userId: string, kind: CardKind): number {
-    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND single_use = ? AND status NOT IN (${TERMINAL_SQL})`)
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND single_use = ? AND status NOT IN (${TERMINAL_SQL}) AND deleted_at IS NULL`)
       .get(userId, kind === 'singleUse' ? 1 : 0) as { n: number }).n);
   }
 
@@ -186,7 +186,7 @@ export class CardService {
   // ---------------- queries ----------------
 
   get(id: string): Card {
-    const row = this.db.prepare('SELECT * FROM cards WHERE id = ?').get(id) as Row | undefined;
+    const row = this.db.prepare('SELECT * FROM cards WHERE id = ? AND deleted_at IS NULL').get(id) as Row | undefined;
     if (!row) throw notFound('Card');
     return toCard(row);
   }
@@ -198,7 +198,7 @@ export class CardService {
 
   /** Admin listing with optional filters. */
   list(filter: { status?: string; userId?: string; q?: string; limit?: number; offset?: number } = {}): { items: Array<Card & { userEmail: string }>; total: number } {
-    const where: string[] = [];
+    const where: string[] = ['c.deleted_at IS NULL'];
     const args: string[] = [];
     if (filter.status) { where.push('c.status = ?'); args.push(filter.status); }
     if (filter.userId) { where.push('c.user_id = ?'); args.push(filter.userId); }
@@ -206,7 +206,7 @@ export class CardService {
       where.push('(u.email LIKE ? OR c.nickname LIKE ? OR c.masked_pan LIKE ? OR c.id = ?)');
       args.push(`%${filter.q}%`, `%${filter.q}%`, `%${filter.q}%`, filter.q);
     }
-    const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const w = `WHERE ${where.join(' AND ')}`;
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM cards c JOIN users u ON u.id = c.user_id ${w}`).get(...args) as { n: number }).n);
     const rows = this.db
       .prepare(`SELECT c.*, u.email AS user_email FROM cards c JOIN users u ON u.id = c.user_id ${w} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`)
@@ -215,12 +215,12 @@ export class CardService {
   }
 
   countByStatus(): Record<string, number> {
-    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM cards GROUP BY status').all() as Array<{ status: string; n: number }>;
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM cards WHERE deleted_at IS NULL GROUP BY status').all() as Array<{ status: string; n: number }>;
     return Object.fromEntries(rows.map((r) => [r.status, Number(r.n)]));
   }
 
   listByUser(userId: string): Card[] {
-    return (this.db.prepare('SELECT * FROM cards WHERE user_id = ? ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toCard);
+    return (this.db.prepare('SELECT * FROM cards WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at DESC').all(userId) as unknown as Row[]).map(toCard);
   }
 
   // ---------------- issue ----------------
@@ -372,6 +372,18 @@ export class CardService {
   }
 
   // ---------------- lifecycle ----------------
+
+  /**
+   * Admin: delete a card that failed to issue. It never existed upstream and its issue fee and
+   * reserve were returned when it failed; the row is kept (hidden) for those ledger entries.
+   */
+  async remove(id: string): Promise<Card> {
+    let card = this.get(id);
+    if (card.status !== 'FAILED') throw conflict('card_not_failed', '只能删除开卡失败的卡片');
+    if (!card.settledAt) card = await this.settle(card);
+    this.db.prepare('UPDATE cards SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL').run(nowIso(), nowIso(), id);
+    return card;
+  }
 
   freeze(id: string): Promise<Card> {
     return this.changeStatus(id, 'INACTIVE');

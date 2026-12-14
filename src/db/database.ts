@@ -367,6 +367,11 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE card_products ADD COLUMN require_kyc INTEGER NOT NULL DEFAULT 0;
   `,
+  // v12: admins can delete cards that failed to issue. Soft delete: the row stays for the ledger
+  // entries that reference it (issue fee and its refund, reserve and its release), hidden everywhere else.
+  `
+  ALTER TABLE cards ADD COLUMN deleted_at TEXT;
+  `,
 ];
 
 export type Db = DatabaseSync;

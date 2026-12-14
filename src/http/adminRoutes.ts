@@ -217,6 +217,16 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
       return card;
     });
   }
+  // Delete a card that failed to issue (no upstream card, fee and reserve already returned).
+  app.post('/cards/:id/delete', async (req) => {
+    const { id } = idParam.parse(req.params);
+    const card = await s.cards.remove(id);
+    audit(req, 'card.delete', { type: 'card', id }, {
+      userId: card.userId, provider: card.provider, currency: card.currency, amount: card.allocatedAmount,
+      issueFee: card.issueFee, failureReason: card.failureReason, createdAt: card.createdAt,
+    });
+    return { ok: true };
+  });
   app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(idParam.parse(req.params).id));
   // Change a card's limits. PREFUNDED: the total is the money on the card, moved from / to the wallet.
   app.post('/cards/:id/limits', async (req) => {

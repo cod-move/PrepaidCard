@@ -321,7 +321,7 @@ export class ChannelService {
     const n = (sql: string) => Number((this.db.prepare(sql).get(name) as { n: number }).n);
     return {
       cardholders: n('SELECT COUNT(*) AS n FROM cardholders WHERE provider = ?'),
-      cards: n('SELECT COUNT(*) AS n FROM cards WHERE provider = ?'),
+      cards: n('SELECT COUNT(*) AS n FROM cards WHERE provider = ? AND deleted_at IS NULL'),
       // Products without a channel issue on the default one.
       products: Number((this.db.prepare('SELECT COUNT(*) AS n FROM card_products WHERE provider = ? OR (provider IS NULL AND ? = ?)').get(name, name, this.registry.defaultNameOf()) as { n: number }).n),
     };

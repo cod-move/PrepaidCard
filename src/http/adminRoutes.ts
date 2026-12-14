@@ -217,6 +217,22 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
       return card;
     });
   }
+  app.get('/cards/:id/limits', async (req) => s.cards.remainingLimits(idParam.parse(req.params).id));
+  // Change a card's limits. PREFUNDED: the total is the money on the card, moved from / to the wallet.
+  app.post('/cards/:id/limits', async (req) => {
+    elevated(req);
+    const { id } = idParam.parse(req.params);
+    const amount = z.number().int().min(1).max(100_000_000);
+    const body = z.object({ amount: amount.nullable().optional(), perTransactionLimit: amount.nullable().optional(), reason }).parse(req.body);
+    const before = s.cards.get(id);
+    const card = await s.cards.adjustLimits(id, { amount: body.amount, perTransactionLimit: body.perTransactionLimit });
+    audit(req, 'card.limits', { type: 'card', id }, {
+      reason: body.reason, currency: card.currency,
+      before: { allocated: before.allocatedAmount, limits: before.controls.limits },
+      after: { allocated: card.allocatedAmount, limits: card.controls.limits },
+    });
+    return card;
+  });
 
   // ---------- transactions ----------
   app.get('/transactions', async (req) => {

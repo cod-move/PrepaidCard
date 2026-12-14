@@ -1111,7 +1111,7 @@ async function depositPage(root, [id], stale) {
   setTimeout(poll, 4000);
 }
 
-const COUNTRIES = [['US', '美国'], ['GB', '英国'], ['HK', '中国香港'], ['SG', '新加坡'], ['AU', '澳大利亚'], ['CA', '加拿大'], ['DE', '德国'], ['JP', '日本']];
+const COUNTRIES = [['CN', '中国大陆'], ['HK', '中国香港'], ['MO', '中国澳门'], ['TW', '中国台湾'], ['US', '美国'], ['GB', '英国'], ['SG', '新加坡'], ['AU', '澳大利亚'], ['CA', '加拿大'], ['DE', '德国'], ['JP', '日本']];
 
 const ID_TYPES = [['PASSPORT', '护照'], ['ID_CARD', '身份证'], ['DRIVERS_LICENSE', '驾照']];
 const DOCS = { ID_FRONT: '证件正面（护照为个人信息页）', ID_BACK: '证件背面', SELFIE: '手持证件自拍', PROOF_OF_ADDRESS: '地址证明（可选）' };

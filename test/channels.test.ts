@@ -283,3 +283,60 @@ describe('single-use cards and card amount ranges', () => {
     assert.deepEqual(pricing.defaults.ranges, { regular: { min: 500, max: 50_000 }, singleUse: { min: 100, max: 5_000 } });
   });
 });
+
+describe('admin card limits', () => {
+  const bal = (id: string) => services.wallet.balances(id).find((b) => b.currency === 'USD')!;
+  const upstreamLimits = (providerCardId: string) => (services.providers.get('mock') as MockAdapter).cards.get(providerCardId)!.input.controls.limits;
+
+  it('raises and lowers a prefunded card, moving money between wallet and card, not below what was spent', async () => {
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const card = await ok(u.c('POST', '/cards', { currency: 'USD', amount: 5_000 }), 201);
+    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [5_000, 5_000]);
+
+    // Users cannot, and admins need a fresh second factor.
+    assert.equal((await u.c('POST', `/admin/cards/${card.id}/limits`, { amount: 8_000, reason: 'test' })).statusCode, 403);
+    const a = await admin();
+    const raised = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 8_000, perTransactionLimit: 2_000, reason: '客户提额' }));
+    assert.equal(raised.allocatedAmount, 8_000);
+    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [2_000, 8_000]);
+    assert.deepEqual(upstreamLimits(card.providerCardId), [{ interval: 'ALL_TIME', amount: 8_000 }, { interval: 'PER_TRANSACTION', amount: 2_000 }]);
+
+    // Ignores product ranges but not the wallet.
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: 50_000, reason: 'too much' })).statusCode, 402, 'wallet short');
+    assert.equal(services.cards.get(card.id).allocatedAmount, 8_000, 'nothing changed');
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { perTransactionLimit: 9_000, reason: 'x1' })).json().error.code, 'invalid_limit');
+
+    (services.providers.get('mock') as MockAdapter).spent.set(card.providerCardId, 3_000);
+    assert.equal((await a('GET', `/admin/cards/${card.id}/limits`)).json().limits[0].remaining, 5_000);
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: 2_500, reason: '降额' })).json().error.code, 'amount_below_used');
+    const lowered = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 4_000, perTransactionLimit: null, reason: '降额' }));
+    assert.equal(lowered.allocatedAmount, 4_000);
+    assert.deepEqual(lowered.controls.limits, [{ interval: 'ALL_TIME', amount: 4_000 }]);
+    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [6_000, 4_000]);
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: null, reason: 'x2' })).json().error.code, 'invalid_amount');
+
+    const audit = db.prepare(`SELECT detail_json FROM admin_audit WHERE action = 'card.limits' ORDER BY created_at`).all() as Array<{ detail_json: string }>;
+    assert.equal(audit.length, 2);
+    assert.equal(JSON.parse(audit[1]!.detail_json).after.allocated, 4_000);
+
+    // Closing settles against the lowered amount: 3000 spent, 1000 back.
+    await ok(u.c('POST', `/cards/${card.id}/close`));
+    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [7_000, 0]);
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { amount: 5_000, reason: 'closed' })).json().error.code, 'card_terminal');
+  });
+
+  it('changes a wallet card\'s caps without touching the wallet', async () => {
+    const u = await user();
+    await u.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const card = await ok(u.c('POST', '/cards', { currency: 'USD', fundingMode: 'WALLET', perTransactionLimit: 1_000 }), 201);
+    const a = await admin();
+    const capped = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: 30_000, perTransactionLimit: 5_000, reason: '提额' }));
+    assert.deepEqual(capped.controls.limits, [{ interval: 'ALL_TIME', amount: 30_000 }, { interval: 'PER_TRANSACTION', amount: 5_000 }]);
+    assert.equal(capped.allocatedAmount, 0);
+    assert.deepEqual([bal(u.id).available, bal(u.id).reserved], [10_000, 0]);
+    const uncapped = await ok(a('POST', `/admin/cards/${card.id}/limits`, { amount: null, reason: '去掉上限' }));
+    assert.deepEqual(uncapped.controls.limits, [{ interval: 'PER_TRANSACTION', amount: 5_000 }]);
+    assert.equal((await a('POST', `/admin/cards/${card.id}/limits`, { perTransactionLimit: null, reason: 'x3' })).json().error.code, 'invalid_limit');
+  });
+});

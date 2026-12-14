@@ -414,37 +414,101 @@ export class CardService {
       ...card.controls,
       limits: card.controls.limits.map((l) => (l.interval === 'ALL_TIME' ? { ...l, amount: newTotal } : l)),
     };
+    return this.applyControls(card, newControls, newTotal);
+  }
 
-    transaction(this.db, () => {
-      this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RESERVE', availableDelta: -amount, reservedDelta: amount, cardId: card.id });
-      this.db
-        .prepare('UPDATE cards SET allocated_amount = ?, controls_json = ?, updated_at = ? WHERE id = ?')
-        .run(newTotal, JSON.stringify(newControls), nowIso(), card.id);
-    });
-
-    const provider = this.providers.get(card.provider);
-    try {
-      const upstream = await provider.updateCard(card.providerCardId!, { controls: newControls });
-      return this.applyUpstream(this.get(id), upstream);
-    } catch (err) {
-      const applied = await provider
-        .getRemainingLimits(card.providerCardId!)
-        .then((r) => r.limits.find((l) => l.interval === 'ALL_TIME')?.amount === newTotal)
-        .catch(() => undefined);
-      if (applied === true) return this.get(id);
-      if (applied === undefined) {
-        // Can't tell: keep the money reserved (safe for the platform) and flag for reconciliation.
-        this.log.error({ cardId: id, amount, err }, 'top-up outcome unknown; needs manual reconciliation');
-        throw new AppError(503, 'upstream_pending', 'Top-up outcome unknown; funds held pending reconciliation');
-      }
-      transaction(this.db, () => {
-        this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: amount, reservedDelta: -amount, cardId: card.id });
-        this.db
-          .prepare('UPDATE cards SET allocated_amount = ?, controls_json = ?, updated_at = ? WHERE id = ?')
-          .run(card.allocatedAmount, JSON.stringify(card.controls), nowIso(), card.id);
-      });
-      throw err instanceof ProviderError ? new AppError(424, 'upstream_rejected', err.message) : err;
+  /**
+   * Admin: set a live card's limits, ignoring product amount ranges. undefined = unchanged.
+   *   amount: the new ALL_TIME total. PREFUNDED: the funds on the card; the difference is reserved from
+   *           (or released to) the user's wallet, and it cannot go below what was already spent or held.
+   *           WALLET: the lifetime spend cap; null removes it.
+   *   perTransactionLimit: null removes it (WALLET cards must keep one).
+   */
+  async adjustLimits(id: string, input: { amount?: number | null; perTransactionLimit?: number | null }): Promise<Card> {
+    const card = this.requireLive(id);
+    for (const [k, v] of Object.entries(input)) {
+      if (v === null || v === undefined) continue;
+      assertMinorAmount(v, k);
+      if (v === 0) throw badRequest('invalid_limit', `${k} must be > 0`);
     }
+    const prefunded = card.fundingMode === 'PREFUNDED';
+    const current = (interval: 'ALL_TIME' | 'PER_TRANSACTION') => card.controls.limits.find((l) => l.interval === interval)?.amount ?? null;
+    const allTime = input.amount === undefined ? current('ALL_TIME') : input.amount;
+    const perTx = input.perTransactionLimit === undefined ? current('PER_TRANSACTION') : input.perTransactionLimit;
+    if (prefunded && allTime === null) throw badRequest('invalid_amount', '预存额度卡必须有卡内额度');
+    if (!prefunded && perTx === null) throw badRequest('invalid_limit', '钱包扣款卡必须设置单笔限额');
+    if (allTime !== null && perTx !== null && perTx > allTime) throw badRequest('invalid_limit', '单笔限额不能超过总额度');
+    if (allTime === current('ALL_TIME') && perTx === current('PER_TRANSACTION')) return card;
+
+    const nextAllocated = prefunded ? allTime! : 0;
+    if (nextAllocated < card.allocatedAmount) {
+      const remaining = await this.providers
+        .get(card.provider)
+        .getRemainingLimits(card.providerCardId!)
+        .then((r) => r.limits.find((l) => l.interval === 'ALL_TIME')?.remaining);
+      if (remaining === undefined) throw conflict('limits_unknown', '读不到这张卡的剩余额度，暂时不能调低');
+      const used = card.allocatedAmount - Math.min(remaining, card.allocatedAmount);
+      if (nextAllocated < used) {
+        throw badRequest('amount_below_used', `这张卡已消费或冻结 ${fmt(used, card.currency)}，卡内额度不能低于这个金额`);
+      }
+    }
+    const controls: CardControls = {
+      ...card.controls,
+      limits: [
+        ...(allTime !== null ? [{ interval: 'ALL_TIME' as const, amount: allTime }] : []),
+        ...(perTx !== null ? [{ interval: 'PER_TRANSACTION' as const, amount: perTx }] : []),
+      ],
+    };
+    return this.applyControls(card, controls, nextAllocated);
+  }
+
+  /**
+   * Push new controls upstream and keep the wallet in step with the card's funds (allocated amount).
+   * Raising: reserve first, then update upstream; if upstream fails, reconcile against its actual limit
+   * before rolling back. Lowering / limits only: update upstream first, then release the difference.
+   */
+  private async applyControls(card: Card, controls: CardControls, nextAllocated: number): Promise<Card> {
+    const delta = nextAllocated - card.allocatedAmount;
+    const save = (allocated: number, c: CardControls) =>
+      this.db.prepare('UPDATE cards SET allocated_amount = ?, controls_json = ?, updated_at = ? WHERE id = ?').run(allocated, JSON.stringify(c), nowIso(), card.id);
+    if (delta > 0) {
+      transaction(this.db, () => {
+        this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RESERVE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
+        save(nextAllocated, controls);
+      });
+    }
+    const provider = this.providers.get(card.provider);
+    const allTime = controls.limits.find((l) => l.interval === 'ALL_TIME')?.amount;
+    let upstream: ProviderCard | undefined;
+    try {
+      upstream = await provider.updateCard(card.providerCardId!, { controls });
+    } catch (err) {
+      const applied = allTime === undefined ? false : await provider
+        .getRemainingLimits(card.providerCardId!)
+        .then((r) => r.limits.find((l) => l.interval === 'ALL_TIME')?.amount === allTime)
+        .catch(() => undefined);
+      if (applied === undefined && delta > 0) {
+        // Can't tell: keep the money reserved (safe for the platform) and flag for reconciliation.
+        this.log.error({ cardId: card.id, delta, err }, 'limit change outcome unknown; needs manual reconciliation');
+        throw new AppError(503, 'upstream_pending', 'Limit change outcome unknown; funds held pending reconciliation');
+      }
+      if (applied !== true) {
+        if (delta > 0) {
+          transaction(this.db, () => {
+            this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: delta, reservedDelta: -delta, cardId: card.id });
+            save(card.allocatedAmount, card.controls);
+          });
+        }
+        throw err instanceof ProviderError ? new AppError(424, 'upstream_rejected', err.message) : err;
+      }
+    }
+    if (delta <= 0) {
+      transaction(this.db, () => {
+        if (delta < 0) this.wallet.apply({ userId: card.userId, currency: card.currency, type: 'CARD_RELEASE', availableDelta: -delta, reservedDelta: delta, cardId: card.id });
+        save(nextAllocated, controls);
+      });
+    }
+    return upstream ? this.applyUpstream(this.get(card.id), upstream) : this.get(card.id);
   }
 
   /**

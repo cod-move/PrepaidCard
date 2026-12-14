@@ -3,7 +3,7 @@
 
 import {
   $, $$, api, adminApi, html, raw, icons, money, toMinor, fmtDate, toast, openSheet, confirmSheet, withBusy, withStepUp,
-  hashRoute, setDevMail, CURRENCIES,
+  hashRoute, setDevMail, CURRENCIES, fractionDigits,
 } from '../assets/lib.js';
 
 const state = { me: null };
@@ -258,10 +258,11 @@ async function userDetailPage(root, [id], stale) {
         <td class="num">${r.fixedAmount && r.currency ? money(r.fixedAmount, r.currency) : '—'}</td><td class="num">${r.rateBps ? bps(r.rateBps) : '—'}</td>
         <td class="num"><button class="btn ghost sm danger" data-del-rule="${r.id}">删除</button></td></tr>`), '使用平台默认费率')}</div>
     <div class="section-title"><h2>卡片</h2></div>
-    <div class="panel">${table(['卡片', '状态', '模式', ['额度', 'num'], ['开卡费', 'num'], '开卡时间'],
+    <div class="panel">${table(['卡片', '状态', '模式', ['额度', 'num'], ['开卡费', 'num'], '开卡时间', ''],
       d.cards.map((c) => html`<tr><td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}</td>
-        <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${c.fundingMode === 'PREFUNDED' ? money(c.allocatedAmount, c.currency) : '—'}</td>
-        <td class="num">${c.issueFee ? money(c.issueFee, c.currency) : '—'}</td><td>${fmtDate(c.createdAt)}</td></tr>`))}</div>
+        <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${limitsCell(c)}</td>
+        <td class="num">${c.issueFee ? money(c.issueFee, c.currency) : '—'}</td><td>${fmtDate(c.createdAt)}</td>
+        <td class="num">${cardIsLive(c) ? html`<button class="btn ghost sm" data-limits="${c.id}">调整额度</button>` : ''}</td></tr>`))}</div>
     <div class="section-title"><h2>资金流水</h2><span class="small muted">最近 50 条</span></div>
     <div class="panel">${table(['时间', '类型', ['可用', 'num'], ['预存', 'num'], ['冻结', 'num'], '备注'],
       d.ledger.map((e) => html`<tr><td>${fmtDate(e.createdAt)}</td><td>${LEDGER[e.type] ?? e.type}</td>
@@ -298,6 +299,7 @@ async function userDetailPage(root, [id], stale) {
   const en = $('[data-enable]', root);
   en?.addEventListener('click', () => withBusy(en, async () => { await adminApi('POST', `/users/${id}/enable`); done('账户已启用'); }));
   $('[data-add-rule]', root).addEventListener('click', () => openRuleSheet(products.items, { userId: id }));
+  bindLimits(root, d.cards);
   $('[data-max-cards]', root).addEventListener('click', () => openSheet({
     title: '卡片数量上限',
     submitLabel: '保存',
@@ -460,6 +462,66 @@ async function kycDetailPage(root, [id], stale) {
   });
 }
 
+const cardIsLive = (c) => Boolean(c.providerCardId) && ['ACTIVE', 'INACTIVE'].includes(c.status);
+const limitOf = (c, interval) => c.controls?.limits?.find((l) => l.interval === interval)?.amount ?? null;
+/** Card limits for tables: prefunded amount, or the wallet card's cap; per-transaction limit below. */
+function limitsCell(c) {
+  const all = limitOf(c, 'ALL_TIME');
+  const per = limitOf(c, 'PER_TRANSACTION');
+  const main = c.fundingMode === 'PREFUNDED' ? money(c.allocatedAmount, c.currency) : all !== null ? `上限 ${money(all, c.currency)}` : '不限总额';
+  return html`${main}${per !== null ? html`<div class="small muted">单笔 ${money(per, c.currency)}</div>` : ''}`;
+}
+const toInput = (minor, cur) => (minor === null ? '' : (minor / 10 ** fractionDigits(cur)).toFixed(fractionDigits(cur)));
+
+function bindLimits(root, cards) {
+  root.querySelectorAll('[data-limits]').forEach((b) => b.addEventListener('click', () => withBusy(b, async () => {
+    const c = cards.find((x) => x.id === b.dataset.limits);
+    if (c) await openLimitsSheet(c);
+  })));
+}
+
+/** Admin: change a live card's total and per-transaction limits (prefunded: moves money to / from the wallet). */
+async function openLimitsSheet(c) {
+  const prefunded = c.fundingMode === 'PREFUNDED';
+  const remaining = await adminApi('GET', `/cards/${c.id}/limits`).catch(() => null);
+  const allRemaining = remaining?.limits?.find((l) => l.interval === 'ALL_TIME')?.remaining;
+  const used = prefunded && allRemaining !== undefined ? c.allocatedAmount - Math.min(allRemaining, c.allocatedAmount) : null;
+  const cur = c.currency;
+  openSheet({
+    title: `调整额度 · ${c.nickname || c.maskedPan || '卡片'}`,
+    submitLabel: '确认调整',
+    body: html`<div class="form">
+      <div class="banner warn small">${raw(icons.alert)}<div class="grow">${prefunded
+        ? '预存额度卡：调高的差额从用户钱包可用余额划入卡内，调低的差额退回钱包。不受卡产品额度范围限制。'
+        : '钱包扣款卡：只改上游限额，不动钱包余额。累计上限留空 = 不限，单笔限额必填。'}</div></div>
+      <div class="small muted">当前：${limitsCell(c)}${used !== null ? html`<div>已消费 / 冻结 ${money(used, cur)}，卡内剩余 ${money(c.allocatedAmount - used, cur)}</div>` : ''}</div>
+      <div class="fields-2">
+        <label class="field"><span>${prefunded ? '卡内额度（总额）' : '累计上限（可留空）'}</span><input class="input" name="amount" inputmode="decimal" value="${toInput(prefunded ? c.allocatedAmount : limitOf(c, 'ALL_TIME'), cur)}" placeholder="${prefunded ? '' : '不限'}"></label>
+        <label class="field"><span>单笔限额${prefunded ? '（可留空）' : ''}</span><input class="input" name="perTx" inputmode="decimal" value="${toInput(limitOf(c, 'PER_TRANSACTION'), cur)}" placeholder="${prefunded ? '不限' : ''}"></label>
+      </div>
+      <label class="field"><span>原因</span><input class="input" name="reason" maxlength="200" placeholder="如：客户申请提额"></label></div>`,
+    async onSubmit(form) {
+      const read = (el, label) => {
+        const v = el.value.trim();
+        if (!v) return null;
+        const n = toMinor(v, cur);
+        if (!(n > 0)) throw new Error(`请输入有效的${label}`);
+        return n;
+      };
+      const amount = read(form.amount, '额度');
+      const perTransactionLimit = read(form.perTx, '单笔限额');
+      if (prefunded && amount === null) throw new Error('请填写卡内额度');
+      if (!prefunded && perTransactionLimit === null) throw new Error('钱包扣款卡必须设置单笔限额');
+      if (used !== null && amount < used) throw new Error(`卡内额度不能低于已消费 / 冻结的 ${money(used, cur)}`);
+      if (form.reason.value.trim().length < 2) throw new Error('请填写原因');
+      const r = await guarded(() => adminApi('POST', `/cards/${c.id}/limits`, { amount, perTransactionLimit, reason: form.reason.value.trim() }), '调整卡片额度需要二次验证');
+      if (!r) throw new Error('需要完成二次验证');
+      toast('额度已调整', 'success');
+      rerender();
+    },
+  });
+}
+
 async function cardsPage(root, _p, stale) {
   const query = q();
   const params = { q: query.get('q') ?? '', status: query.get('status') ?? '', offset: Number(query.get('offset') ?? 0) };
@@ -475,13 +537,15 @@ async function cardsPage(root, _p, stale) {
     <div class="panel">${table(['用户', '卡片', '状态', '模式', ['额度', 'num'], '开卡时间', ''],
       r.items.map((c) => html`<tr><td><a href="#/users/${c.userId}">${c.userEmail}</a></td>
         <td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}</td>
-        <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${c.fundingMode === 'PREFUNDED' ? money(c.allocatedAmount, c.currency) : c.currency}</td>
+        <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${limitsCell(c)}</td>
         <td>${fmtDate(c.createdAt)}</td>
-        <td class="num">${c.status === 'ACTIVE' ? html`<button class="btn ghost sm" data-act="freeze" data-id="${c.id}">冻结</button>` : ''}
+        <td class="num">${cardIsLive(c) ? html`<button class="btn ghost sm" data-limits="${c.id}">额度</button>` : ''}
+          ${c.status === 'ACTIVE' ? html`<button class="btn ghost sm" data-act="freeze" data-id="${c.id}">冻结</button>` : ''}
           ${c.status === 'INACTIVE' ? html`<button class="btn ghost sm" data-act="unfreeze" data-id="${c.id}">解冻</button>` : ''}
           ${['ACTIVE', 'INACTIVE'].includes(c.status) ? html`<button class="btn ghost sm danger" data-act="close" data-id="${c.id}">注销</button>` : ''}</td></tr>`))}
       ${pager(r.total, limit, params.offset, '/cards', params)}</div>`);
   $('[data-search]', root).addEventListener('submit', (e) => { e.preventDefault(); go(withQuery('/cards', { q: e.target.q.value.trim(), status: e.target.status.value })); });
+  bindLimits(root, r.items);
   $$('[data-act]', root).forEach((b) => b.addEventListener('click', async () => {
     const act = b.dataset.act;
     if (act === 'close' && !(await confirmSheet({ title: '注销卡片', message: '注销后不可恢复，预存额度会退回用户钱包。', confirmLabel: '确认注销', danger: true }))) return;
@@ -1201,7 +1265,7 @@ async function emailsPage(root, _p, stale) {
 
 const ACTION = {
   'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
-  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片',
+  'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',
   'settings.cards': '修改开卡数量', 'settings.bepusdt': '修改 BEpusdt', 'settings.epay': '修改易支付', 'settings.currencies': '修改币种',

@@ -1,0 +1,42 @@
+# docker compose up -d --build
+# Settings come from .env (see .env.example and docs/docker.md). POSTGRES_PASSWORD is required.
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vcard
+      POSTGRES_USER: vcard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vcard -d vcard"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build: .
+    image: vcard:latest
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      # Overrides any DATABASE_URL / DATA_DIR in .env: inside compose the database is the db service.
+      DATABASE_URL: postgres://vcard:${POSTGRES_PASSWORD}@db:5432/vcard
+      DATA_DIR: /app/data
+      PORT: 3000
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Only this machine can reach it; put Nginx / 宝塔 / Caddy in front for HTTPS.
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+    volumes:
+      - appdata:/app/data
+
+volumes:
+  pgdata:
+  appdata:

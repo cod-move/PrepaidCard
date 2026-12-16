@@ -5,7 +5,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
-import { isIP } from 'node:net';
 import { z } from 'zod';
 import type { Services } from '../app.ts';
 import { AppError, notFound } from '../errors.ts';
@@ -364,18 +363,13 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   app.post('/cards/:id/sync', async (req) => s.transactions.syncCard((await ownCard(req, idParam.parse(req.params).id)).id));
 
   // ---------- wallet top-up (payment gateway) ----------
-  /** Payer IP for gateways that want one (EPay mapi). Informational only, so proxy headers are fine. */
-  const payerIp = (req: FastifyRequest): string => {
-    const h = (n: string) => String(req.headers[n] ?? '').split(',')[0]!.trim();
-    return [h('cf-connecting-ip'), h('x-real-ip'), h('x-forwarded-for'), req.ip].find((v) => isIP(v)) ?? '127.0.0.1';
-  };
   app.get('/deposits/options', async () => s.deposits.options());
   app.get('/deposits', async (req) => ({ items: await s.deposits.listByUser(me(req).id) }));
   app.post('/deposits', async (req, reply) => {
     const user = verified(req);
     const body = z.object({ currency, amount: minor.positive().max(1_000_000_000), method: z.string().max(60).optional() }).parse(req.body);
     const device = /Mobile|Android|iPhone|iPad/i.test(String(req.headers['user-agent'] ?? '')) ? 'mobile' : 'pc';
-    return reply.status(201).send(await s.deposits.create(user.id, body.currency, body.amount, body.method, { ip: payerIp(req), device }));
+    return reply.status(201).send(await s.deposits.create(user.id, body.currency, body.amount, body.method, { ip: req.ip, device }));
   });
   const ownDeposit = async (req: FastifyRequest) => {
     const order = await s.deposits.get(idParam.parse(req.params).id);

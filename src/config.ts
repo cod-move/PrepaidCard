@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { databaseUrlFromEnv } from './db/database.ts';
+import { parseCidrs } from './http/clientIp.ts';
 
 const schema = z
   .object({
@@ -21,6 +22,10 @@ const schema = z
     SMTP_URL: z.string().optional(),
     MAIL_FROM: z.string().default('VCard <no-reply@localhost>'),
     APP_NAME: z.string().default('VCard'),
+    // Extra reverse proxies / CDNs allowed to report the client IP (X-Forwarded-For), e.g. "203.0.113.0/24, 2001:db8::/32".
+    // This machine, private networks (Docker, LAN) and Cloudflare are always trusted (Cloudflare unless TRUST_CLOUDFLARE=false).
+    TRUSTED_PROXIES: z.string().default(''),
+    TRUST_CLOUDFLARE: z.enum(['true', 'false']).default('true'),
     // Demo helpers (test top-up, simulated card payments). Defaults to on only when mock is the default provider.
     ENABLE_DEV_TOOLS: z.enum(['true', 'false']).optional(),
     ENABLE_MOCK_PROVIDER: z
@@ -55,6 +60,8 @@ const schema = z
     smtpUrl: env.SMTP_URL || undefined,
     mailFrom: env.MAIL_FROM,
     appName: env.APP_NAME,
+    trustedProxies: parseCidrs(env.TRUSTED_PROXIES),
+    trustCloudflare: env.TRUST_CLOUDFLARE === 'true',
     enableDevTools: env.ENABLE_DEV_TOOLS ? env.ENABLE_DEV_TOOLS === 'true' : env.DEFAULT_PROVIDER === 'mock',
     // Mock is on when explicitly enabled or when it's the default provider.
     enableMock: env.ENABLE_MOCK_PROVIDER || env.DEFAULT_PROVIDER === 'mock',

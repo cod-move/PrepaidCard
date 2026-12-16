@@ -175,6 +175,7 @@ npm run typecheck
 - **Docker**：仓库自带 `Dockerfile` 和 `docker-compose.yml`（应用 + PostgreSQL 17），步骤见 [docs/docker.md](docs/docker.md)。
 - 页面（`/`、`/admin/`）不缓存；页面里的脚本和样式地址带内容哈希（`/v/<哈希>/assets/app.js`），文件一变地址就变，新地址可长期缓存。所以更新后用户刷新页面即可拿到新版本，不受浏览器或反向代理（如宝塔默认给 js/css 加的 `expires 12h`）缓存影响。
 - 更新：备份数据库（`pg_dump`）→ `git pull` → `npm ci --omit=dev` → 重启。数据库结构在启动时自动升级（`schema_migrations` 表记录版本），升级不可回退，回滚代码时要连同备份的数据库一起换回。
+- **真实 IP**：审计日志、登录记录和支付网关拿到的都是用户的真实 IP。应用只相信本机、内网（Docker、局域网）和 Cloudflare 发来的 `X-Forwarded-For`，从右往左跳过这些代理，第一个不是代理的地址就是用户 IP；直接连到应用的人伪造这个头没有用。反向代理要设置 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`（宝塔的反向代理默认就有）。前面还有别的 CDN 或负载均衡时，把它们的 IP 段写进 `TRUSTED_PROXIES`。
 - 宝塔等面板：启动命令用 `npm run start`，运行目录设为仓库根目录（`.env` 从运行目录读取）。
 
 ### 数据库（PostgreSQL）

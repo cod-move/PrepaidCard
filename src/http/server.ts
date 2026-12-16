@@ -10,6 +10,7 @@ import { ProviderError, WebhookVerificationError } from '../providers/types.ts';
 import { registerAdminRoutes } from './adminRoutes.ts';
 import { registerAppRoutes, type WebAppOptions } from './appRoutes.ts';
 import { registerVersionedAssets } from './assets.ts';
+import { trustedProxies } from './clientIp.ts';
 import { registerApiRoutes, registerRemoteAuthRoutes, registerWebhookRoutes } from './routes.ts';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../../public/', import.meta.url));
@@ -30,6 +31,8 @@ export interface ServerOptions {
   logger: boolean;
   /** End-user web app. Omit to serve only the platform API. */
   webApp?: WebAppOptions;
+  /** Which peers may report the client's address in X-Forwarded-For. Default: this machine, private networks, Cloudflare. */
+  trustProxy?: (addr: string) => boolean;
   /** Services are built after Fastify so they can share its logger. */
   services: (log: FastifyBaseLogger) => Services | Promise<Services>;
 }
@@ -45,6 +48,8 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
         }
       : false,
     bodyLimit: 256 * 1024,
+    // req.ip = the real client behind Nginx / Docker / Cloudflare (see clientIp.ts).
+    trustProxy: opts.trustProxy ?? trustedProxies(),
   });
   const services = await opts.services(app.log);
 

@@ -5,6 +5,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from './config.ts';
 import { openDatabase, type Db } from './db/database.ts';
 import { buildServer } from './http/server.ts';
+import { trustedProxies } from './http/clientIp.ts';
 import { AirwallexAdapter } from './providers/airwallex/adapter.ts';
 import { MockAdapter } from './providers/mock/adapter.ts';
 import { ProviderRegistry } from './providers/registry.ts';
@@ -149,6 +150,7 @@ export async function buildApp(config: Config, providers = buildProviders(config
   let services!: Services;
   const server = await buildServer({
     apiKey: config.platformApiKey,
+    trustProxy: trustedProxies({ extra: config.trustedProxies, cloudflare: config.trustCloudflare }),
     logger: true,
     webApp: { cookieSecure: config.cookieSecure, devTools: config.enableDevTools },
     services: async (log) => (services = await buildServices(db, registry, log, { ...config, dataDir: config.dataDir })),

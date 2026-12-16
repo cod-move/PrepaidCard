@@ -87,6 +87,7 @@ server {
 }
 ```
 
+- `X-Forwarded-For` 那一行必须有：应用靠它拿到用户的真实 IP（审计日志、登录记录）。应用只相信本机、Docker 网络和 Cloudflare 发来的这个头；前面还有别的 CDN 或负载均衡时，把它们的 IP 段写进 `.env` 的 `TRUSTED_PROXIES`。
 - 宝塔：网站 → 添加站点 → 设置 → 反向代理，目标 URL 填 `http://127.0.0.1:3000`，再在 SSL 里申请证书。
 - Cloudflare：SSL/TLS 模式用 "Full (strict)"。支付网关回调（`/payments/` 下）和 Airwallex 回调（`/webhooks/`、`/remote-auth/`）是服务器之间的请求，不要让防火墙规则或人机验证拦掉它们。
 - 改完 `.env` 里的 `PUBLIC_BASE_URL` / `COOKIE_SECURE` 后执行 `docker compose up -d` 让应用重新读取。

@@ -41,6 +41,11 @@ export const STATES: Record<string, Region[]> = {
 
 export const hasStates = (country: string) => Object.hasOwn(STATES, country.toUpperCase());
 
+/** Countries whose state is picked from a list in the web app; elsewhere it is typed. */
+export const PICKER_COUNTRIES = ['US', 'CA'];
+/** The lists the web app shows as a drop-down. */
+export const PICKER_STATES: Record<string, Region[]> = Object.fromEntries(PICKER_COUNTRIES.map((c) => [c, STATES[c]!]));
+
 const clean = (s: string) => s.trim().toLowerCase().replace(/[\s.]+/g, ' ').replace(/(州|省|领地|地区)$/, '');
 
 /**

@@ -1269,7 +1269,7 @@ function openKycSheet() {
       <label class="field"><span>地址</span><input class="input" name="line1" autocomplete="address-line1" required placeholder="街道、门牌号"></label>
       <div class="fields-2">
         <label class="field"><span>城市</span><input class="input" name="city" autocomplete="address-level2" required></label>
-        <label class="field" data-state-field hidden><span>州/省</span><select class="input" name="state" autocomplete="address-level1"></select></label>
+        <label class="field"><span>州/省</span><select class="input" name="stateSelect" autocomplete="address-level1" hidden></select><input class="input" name="stateText" autocomplete="address-level1" maxlength="100" placeholder="选填，没有可不填"></label>
       </div>
       <div class="fields-2">
         <label class="field"><span>邮编</span><input class="input" name="postcode" autocomplete="postal-code" required></label>
@@ -1295,13 +1295,14 @@ function openKycSheet() {
     </div>`,
     onOpen(dlg) {
       const form = dlg.querySelector('form');
-      // State: a list of codes for countries that use them (the issuer validates the code); none otherwise.
+      // State: picked from a list for the countries the server sends one for (US, CA); typed elsewhere.
       let states = {};
       const syncState = () => {
         const list = states[form.country.value];
-        const field = $('[data-state-field]', dlg);
-        field.hidden = !list;
-        form.state.innerHTML = list ? String(html`<option value="">请选择</option>${list.map((s) => html`<option value="${s.code}">${s.zh} · ${s.name} (${s.code})</option>`)}`) : '';
+        form.stateSelect.hidden = !list;
+        form.stateText.hidden = Boolean(list);
+        form.stateSelect.innerHTML = list ? String(html`<option value="">请选择</option>${list.map((s) => html`<option value="${s.code}">${s.zh} · ${s.name} (${s.code})</option>`)}`) : '';
+        form.stateText.placeholder = form.country.value === 'AU' ? '如 NSW、VIC、QLD' : '选填，没有可不填';
       };
       form.country.addEventListener('change', syncState);
       api('GET', '/regions').then((r) => { states = r.states; syncState(); }).catch(() => {});
@@ -1335,7 +1336,8 @@ function openKycSheet() {
     async onSubmit(form) {
       const v = (n) => form[n].value.trim();
       for (const n of ['firstName', 'lastName', 'dob', 'line1', 'city', 'postcode', 'idNumber', 'idExpiry']) if (!v(n)) throw new Error('请填写所有必填项');
-      if (!$('[data-state-field]', form).hidden && !form.state.value) throw new Error('请选择州/省');
+      const stateValue = form.stateSelect.hidden ? v('stateText') : form.stateSelect.value;
+      if (!form.stateSelect.hidden && !stateValue) throw new Error('请选择州/省');
       if (!/^[A-Za-z][A-Za-z .'-]*$/.test(v('firstName')) || !/^[A-Za-z][A-Za-z .'-]*$/.test(v('lastName'))) throw new Error('姓名请使用英文字母');
       const idType = form.idType.value;
       const needed = idType === 'PASSPORT' ? ['ID_FRONT', 'SELFIE'] : ['ID_FRONT', 'ID_BACK', 'SELFIE'];
@@ -1346,7 +1348,7 @@ function openKycSheet() {
       await api('POST', '/kyc', {
         mobileNumber: v('mobile') || undefined,
         name: { firstName: v('firstName'), lastName: v('lastName') }, dateOfBirth: v('dob'), nationality: form.nationality.value,
-        address: { line1: v('line1'), city: v('city'), state: v('state') || undefined, postcode: v('postcode'), country: form.country.value },
+        address: { line1: v('line1'), city: v('city'), state: stateValue || undefined, postcode: v('postcode'), country: form.country.value },
         identification: { type: idType, number: v('idNumber'), country: form.idCountry.value, expiryDate: v('idExpiry') },
         documents: kinds.map((kind) => ({ kind, data: files[kind].data })),
         screeningConsent: true,

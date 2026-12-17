@@ -13,7 +13,7 @@ import type { Card } from '../services/cards.ts';
 import { productAllows, type CardProduct } from '../services/fees.ts';
 import type { User } from '../services/users.ts';
 import { KYC_DOC_KINDS } from '../services/kyc.ts';
-import { hasStates, stateCode, STATES } from '../domain/regions.ts';
+import { hasStates, PICKER_COUNTRIES, PICKER_STATES, stateCode, STATES } from '../domain/regions.ts';
 import { cardholderIdentity, country, currency, date, minor } from './routes.ts';
 
 export const SESSION_COOKIE = 'vc_session';
@@ -268,16 +268,25 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   // Until approved, cards are non-personalized.
   app.get('/kyc', async (req) => kycView(me(req).id));
   /** State / province choices per country for the address form; other countries take no state. */
-  app.get('/regions', async () => ({ states: STATES }));
+  app.get('/regions', async () => ({ states: PICKER_STATES }));
   app.post('/kyc', { bodyLimit: KYC_BODY_LIMIT }, async (req, reply) => {
     const user = verified(req);
     const { documents, ...identity } = kycSubmission.parse(req.body);
-    // Store the state as the code the issuer expects; countries without a list keep none.
+    // US / CA pick the state from a list; other countries type it. Where the issuer validates state codes
+    // (countries with a list in regions.ts) it is stored as the code; elsewhere as typed, and optional.
     const addr = identity.address;
+    const typed = addr.state?.trim() ?? '';
     if (hasStates(addr.country)) {
-      const code = stateCode(addr.country, addr.state);
-      if (!code) throw new AppError(400, 'invalid_state', '请选择正确的州/省');
+      const code = stateCode(addr.country, typed);
+      if (!code) {
+        throw new AppError(400, 'invalid_state', PICKER_COUNTRIES.includes(addr.country)
+          ? '请选择正确的州/省'
+          : `请填写正确的州/省，英文名或代码：${STATES[addr.country]!.map((x) => x.code).join('、')}`);
+      }
       addr.state = code;
+    } else if (typed) {
+      if (typed.length > 100) throw new AppError(400, 'invalid_state', '州/省最多 100 个字');
+      addr.state = typed;
     } else {
       delete addr.state;
     }

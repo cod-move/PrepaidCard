@@ -226,7 +226,7 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal((await c('POST', '/kyc', kycBody())).statusCode, 201);
   });
 
-  it('stores the address state as a code and requires one where the country has states', async () => {
+  it('stores the state as a code where the issuer needs one, and as typed elsewhere', async () => {
     const { c } = await signedUp();
     const addr = (over: Record<string, unknown>) => ({ address: { line1: '1 Main St', city: 'X', postcode: '10001', country: 'US', ...over } });
     assert.equal((await c('POST', '/kyc', kycBody(addr({ state: undefined })))).json().error.code, 'invalid_state');
@@ -234,12 +234,30 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal((await c('POST', '/kyc', kycBody(addr({ state: 'new york' })))).statusCode, 201);
     const sub = (await services.kyc.latest((await c('GET', '/me')).json().user.id))!;
     assert.equal((await services.kyc.identity(sub.id)).address.state, 'NY');
-    assert.ok((await c('GET', '/regions')).json().states.AU.some((s: { code: string }) => s.code === 'NSW'));
+    // Drop-down lists only for the US and Canada; other countries type the state.
+    assert.deepEqual(Object.keys((await c('GET', '/regions')).json().states).sort(), ['CA', 'US']);
 
     const other = await signedUp();
     assert.equal((await other.c('POST', '/kyc', kycBody({ address: { line1: '1 Rd', city: 'HK', state: '九龙', postcode: '000000', country: 'HK' } }))).statusCode, 201);
     const sub2 = (await services.kyc.latest((await other.c('GET', '/me')).json().user.id))!;
-    assert.equal((await services.kyc.identity(sub2.id)).address.state, undefined, 'no state for countries without a list');
+    assert.equal((await services.kyc.identity(sub2.id)).address.state, '九龙', 'kept as typed');
+
+    // Australia types the state, but the issuer needs the code: names and codes resolve, anything else is refused.
+    const au = await signedUp();
+    const auBody = (state?: string) => kycBody({ address: { line1: '1 George St', city: 'Sydney', postcode: '2000', country: 'AU', ...(state ? { state } : {}) } });
+    const bad = (await au.c('POST', '/kyc', auBody('Sydney State'))).json().error;
+    assert.equal(bad.code, 'invalid_state');
+    assert.match(bad.message, /NSW/);
+    assert.equal((await au.c('POST', '/kyc', auBody())).json().error.code, 'invalid_state');
+    assert.equal((await au.c('POST', '/kyc', auBody('new south wales'))).statusCode, 201);
+    const sub3 = (await services.kyc.latest((await au.c('GET', '/me')).json().user.id))!;
+    assert.equal((await services.kyc.identity(sub3.id)).address.state, 'NSW');
+
+    // No state at all is fine where the issuer needs none.
+    const jp = await signedUp();
+    assert.equal((await jp.c('POST', '/kyc', kycBody({ address: { line1: '1-1 Chiyoda', city: 'Tokyo', state: '  ', postcode: '100-0001', country: 'JP' } }))).statusCode, 201);
+    const sub4 = (await services.kyc.latest((await jp.c('GET', '/me')).json().user.id))!;
+    assert.equal((await services.kyc.identity(sub4.id)).address.state, undefined);
   });
 
   it('validates identity and documents', async () => {

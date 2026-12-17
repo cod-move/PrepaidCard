@@ -43,7 +43,7 @@ async function route() {
     if (state.me && p !== '/reset-password') return go('/');
     return renderAuth(authRoutes[p], hashRoute().query);
   }
-  if (!state.me) return go('/login');
+  if (!state.me) return p === '/' ? renderLanding() : go('/login');
   const match = routes.map(([re, page, nav]) => [p.match(re), page, nav]).find(([m]) => m);
   if (!match) return go('/');
   const [m, page, nav] = match;
@@ -1369,6 +1369,148 @@ const AUTH_TEXT = {
   forgot: ['找回密码', '输入注册邮箱，我们会发送重置链接', '发送重置链接'],
   reset: ['设置新密码', '设置后所有设备将退出登录', '确认修改'],
 };
+
+// =====================================================================
+// landing page (signed-out visitors at /)
+// =====================================================================
+const BIZ_SCENES = [
+  [icons.bolt, '广告投放', '每个广告账户一张卡，预算即额度。投放结束一键冻结，余额退回钱包，不怕超支。'],
+  [icons.plane, '差旅出行', '机票、酒店、打车给出差员工单独开卡，按行程设额度，回来不用垫钱报销。'],
+  [icons.code, '软件与云服务', '团队 SaaS、云服务器、域名按部门分卡，每笔订阅归属清楚，到期不续直接注销。'],
+  [icons.bag, '采购付款', '给负责采购的同事开预存卡，额度用完即止，供应商扣款一目了然。'],
+  [icons.users, '员工备用金', '替代员工垫付和报销：按人开卡、按月充值，消费明细实时可查。'],
+  [icons.file, '项目独立核算', '每个项目一张卡、一个备注，账目天然分开，月底对账不用再翻聊天记录。'],
+];
+const BIZ_POINTS = [
+  [icons.card, '按人、按用途开卡', '一个账户开多张卡，卡片备注写清用途和使用人'],
+  [icons.shield, '额度与限额', '预存额度用完即止；钱包扣款卡可设单笔和累计上限'],
+  [icons.list, '实时交易明细', '每笔授权、扣款、退款实时入账，按卡查看明细'],
+  [icons.snow, '随时冻结注销', '员工离职或项目结束，一键冻结；注销后未用额度自动退回'],
+];
+const LIFE_SCENES = [
+  [icons.plane, '出境旅行', '订酒店、租车、买景点门票，开一张旅行专用卡，花多少充多少。', 'travel'],
+  [icons.play, '软件订阅', '流媒体、音乐、AI 工具、开发者服务……每个订阅一张卡，想停就冻结，不被自动续费。', 'sub'],
+  [icons.bag, '海外网购', '在海外商城下单，不用把常用银行卡交给陌生网站。', 'shop'],
+  [icons.gift, '游戏与应用内购', '给充值单独设额度，花多少心里有数。', 'game'],
+];
+const STEPS = [
+  ['注册账户', '邮箱注册，验证后即可使用'],
+  ['钱包充值', '用站点开放的支付方式充值到钱包'],
+  ['开卡消费', '选择币种和额度，秒级开出虚拟卡'],
+];
+const FAQ = [
+  ['开卡需要实名吗？', '未实名也可以开不记名卡；上传证件完成实名认证后，新开的卡为实名卡。部分卡产品要求先实名。'],
+  ['支持哪些币种？', '开卡和充值币种以站点开放的为准，开卡时可以选择。外币消费按费率说明收取换汇费。'],
+  ['卡里没用完的钱怎么办？', '预存卡注销后，未使用的额度会自动退回钱包，可以继续用来开新卡。'],
+  ['卡号安全吗？', '完整卡号和 CVV 需要二次验证后才显示；一次性卡用过即失效，适合在不熟悉的网站付款。'],
+];
+
+function renderLanding() {
+  const cards = [
+    { id: 'a1b2c3', fundingMode: 'PREFUNDED', status: 'ACTIVE', nickname: '广告投放 · 市场部', maskedPan: '4000****8817' },
+    { id: 'zz9', fundingMode: 'WALLET', status: 'ACTIVE', nickname: '差旅 · 王经理', maskedPan: '4000****2031' },
+    { id: 'k7', fundingMode: 'PREFUNDED', status: 'ACTIVE', nickname: '视频会员订阅', maskedPan: '4000****4242' },
+  ];
+  const scene = ([icon, title, text, tone]) => html`<article class="lp-scene ${tone ?? ''}"><span class="lp-ico">${raw(icon)}</span><h3>${title}</h3><p>${text}</p></article>`;
+  app.innerHTML = String(html`
+    <div class="lp">
+      <header class="lp-nav">
+        <div class="lp-wrap row between">
+          ${brand}
+          <nav class="lp-links">
+            <button type="button" data-go="biz">企业用卡</button>
+            <button type="button" data-go="life">个人用卡</button>
+            <button type="button" data-go="faq">常见问题</button>
+          </nav>
+          <div class="row"><a class="btn ghost" href="#/login">登录</a><a class="btn primary" href="#/register">免费注册</a></div>
+        </div>
+      </header>
+
+      <section class="lp-hero">
+        <div class="lp-glow" aria-hidden="true"></div>
+        <div class="lp-wrap lp-hero-grid">
+          <div class="lp-hero-text">
+            <span class="lp-kicker">${raw(icons.bolt)}虚拟卡 · 秒级开通</span>
+            <h1>一张卡一个用途，<br><span class="lp-grad">每笔支出都清清楚楚</span></h1>
+            <p class="lp-lead">企业给员工发业务卡，个人用来旅行、订阅和网购。按用途开卡、按额度控制，随时冻结、注销后余额自动退回。</p>
+            <div class="row wrap">
+              <a class="btn primary lg" href="#/register">立即开卡</a>
+              <button class="btn lg" type="button" data-go="biz">了解企业方案</button>
+            </div>
+            <ul class="lp-proof">
+              <li>${raw(icons.bolt)}秒级开卡</li>
+              <li>${raw(icons.shield)}额度可控</li>
+              <li>${raw(icons.snow)}一键冻结</li>
+              <li>${raw(icons.wallet)}多币种钱包</li>
+            </ul>
+          </div>
+          <div class="lp-stack" aria-hidden="true">
+            ${cards.map((c, i) => html`<div class="lp-float f${i}">${vcard(c)}</div>`)}
+            <div class="lp-toast t0">${raw(icons.check)}<div><b>扣款成功</b><small>Google Ads · -$320.00</small></div></div>
+            <div class="lp-toast t1">${raw(icons.snow)}<div><b>卡片已冻结</b><small>项目结束，余额已退回</small></div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="lp-section" id="lp-biz">
+        <div class="lp-wrap">
+          <div class="lp-head"><span class="lp-tag biz">用途一 · 企业</span><h2>给员工发业务卡，告别垫付和报销</h2>
+            <p>公司统一充值，按员工、按项目开卡。谁花的、花在哪、还剩多少，后台一眼看清。</p></div>
+          <div class="lp-grid">${BIZ_SCENES.map((s) => scene([...s, 'biz']))}</div>
+          <div class="lp-band">
+            ${BIZ_POINTS.map(([icon, t, d]) => html`<div class="lp-point"><span class="lp-ico sm">${raw(icon)}</span><div><b>${t}</b><p>${d}</p></div></div>`)}
+          </div>
+        </div>
+      </section>
+
+      <section class="lp-section alt" id="lp-life">
+        <div class="lp-wrap">
+          <div class="lp-head"><span class="lp-tag life">用途二 · 个人</span><h2>旅行、订阅、网购，一个用途一张卡</h2>
+            <p>不用把常用银行卡交给每一个网站。按需开卡、按需充值，不想要了就注销。</p></div>
+          <div class="lp-grid four">${LIFE_SCENES.map(scene)}</div>
+          <div class="lp-callout">
+            <span class="lp-ico">${raw(icons.lock)}</span>
+            <div class="grow"><b>一次性卡：用一次就失效</b><p>试用订阅、在不熟悉的网站付款时用一次性卡，扣完款卡就作废，不怕被盗刷、被偷偷续费。</p></div>
+            <a class="btn primary" href="#/register">开一张试试</a>
+          </div>
+        </div>
+      </section>
+
+      <section class="lp-section">
+        <div class="lp-wrap">
+          <div class="lp-head center"><h2>三步开始用卡</h2></div>
+          <ol class="lp-steps">${STEPS.map(([t, d], i) => html`<li><span class="lp-num">${i + 1}</span><b>${t}</b><p>${d}</p></li>`)}</ol>
+        </div>
+      </section>
+
+      <section class="lp-section alt" id="lp-faq">
+        <div class="lp-wrap lp-narrow">
+          <div class="lp-head center"><h2>常见问题</h2></div>
+          ${FAQ.map(([q, a]) => html`<details class="lp-faq"><summary>${q}</summary><p>${a}</p></details>`)}
+        </div>
+      </section>
+
+      <section class="lp-cta">
+        <div class="lp-wrap center">
+          <h2>现在开出你的第一张虚拟卡</h2>
+          <p>注册只要一分钟，开卡只要几秒钟。</p>
+          <div class="row wrap center-row"><a class="btn lg light" href="#/register">免费注册</a><a class="btn lg ghost-light" href="#/login">已有账户，去登录</a></div>
+        </div>
+      </section>
+
+      <footer class="lp-foot"><div class="lp-wrap row between wrap"><span>© ${site.name}</span><span class="row"><a href="#/login">登录</a><a href="#/register">注册</a></span></div></footer>
+    </div>`);
+  document.title = `${site.name} · 虚拟卡`;
+  $$('[data-go]', app).forEach((b) => b.addEventListener('click', () => $(`#lp-${b.dataset.go}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })));
+  // Sections fade in as they scroll into view.
+  const io = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => entries.forEach((e) => {
+    if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+  }), { threshold: 0.12 }) : null;
+  $$('.lp-scene, .lp-point, .lp-steps li, .lp-callout, .lp-faq', app).forEach((el, i) => {
+    el.style.setProperty('--d', `${(i % 6) * 60}ms`);
+    if (io) { el.classList.add('reveal'); io.observe(el); }
+  });
+}
 
 function renderAuth(mode, query = new URLSearchParams()) {
   const login = mode === 'login';

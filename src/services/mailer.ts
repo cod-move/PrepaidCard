@@ -45,10 +45,23 @@ const toEntry = (r: Row): OutboxEntry => ({
   bodyText: r.body_text, status: r.status, error: r.error, createdAt: r.created_at,
 });
 
+/**
+ * The configured sender ("Name <a@b>" or a bare address) with the site name as its display name, so the
+ * name follows the admin console's site name. Kept as configured when there is no name or no valid address.
+ */
+export function senderOf(configured: string, name: string | undefined): string | { name: string; address: string } {
+  const n = name?.trim();
+  if (!n) return configured;
+  const address = (/<([^<>]+)>\s*$/.exec(configured)?.[1] ?? configured).trim();
+  return /^[^\s@<>]+@[^\s@<>]+$/.test(address) ? { name: n, address } : configured;
+}
+
 export interface MailerOptions {
   smtpUrl?: string;
   from: string;
   settings?: SettingsService;
+  /** Display name of the sender (the site name); the address comes from the configured sender. */
+  senderName?: () => string;
   logger?: { info: (obj: object, msg: string) => void; error: (obj: object, msg: string) => void };
 }
 
@@ -57,6 +70,7 @@ export class Mailer {
   private readonly envTransport: Transporter | undefined;
   private readonly from: string;
   private readonly settings: SettingsService | undefined;
+  private readonly senderName: (() => string) | undefined;
   private readonly log: NonNullable<MailerOptions['logger']>;
   private dbTransport: { version: string; transport: Transporter; from: string } | undefined;
 
@@ -64,6 +78,7 @@ export class Mailer {
     this.db = db;
     this.from = opts.from;
     this.settings = opts.settings;
+    this.senderName = opts.senderName;
     this.envTransport = opts.smtpUrl ? nodemailer.createTransport(opts.smtpUrl) : undefined;
     this.log = opts.logger ?? { info: () => {}, error: () => {} };
   }
@@ -99,8 +114,13 @@ export class Mailer {
     return this.dbTransport;
   }
 
-  private current(): { transport: Transporter; from: string } | undefined {
-    return this.settingsTransport() ?? (this.envTransport ? { transport: this.envTransport, from: this.from } : undefined);
+  private current(): { transport: Transporter; from: string | { name: string; address: string } } | undefined {
+    const t = this.settingsTransport() ?? (this.envTransport ? { transport: this.envTransport, from: this.from } : undefined);
+    return t && { transport: t.transport, from: this.sender(t.from) };
+  }
+
+  private sender(configured: string): string | { name: string; address: string } {
+    return senderOf(configured, this.senderName?.());
   }
 
   /** Admin "send test email": unlike send(), reports the SMTP error to the caller. */

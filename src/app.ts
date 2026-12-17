@@ -124,7 +124,7 @@ export async function buildServices(db: Db, providers: ProviderRegistry, logger?
   });
   const transactions = new TransactionService(db, providers, cards, wallet, { logger, fees });
   const webhooks = new WebhookService(db, providers, cardholders, cards, transactions);
-  const mailer = new Mailer(db, { smtpUrl: o.smtpUrl, from: o.mailFrom, logger, settings });
+  const mailer = new Mailer(db, { smtpUrl: o.smtpUrl, from: o.mailFrom, logger, settings, senderName: appName });
   const auth = new AuthService({
     db, users, tokens: new TokenService(db), mailer, box, limiter: new RateLimiter(),
     publicBaseUrl: o.publicBaseUrl, appName, devOutbox: o.enableDevTools,

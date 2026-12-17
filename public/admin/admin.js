@@ -1279,7 +1279,7 @@ async function settingsPage(root, _p, stale) {
           <label class="field"><span>用户名</span><input class="input" name="user" value="${smtp.user}" autocomplete="off"></label>
           <label class="field"><span>密码 / 授权码</span><input class="input" type="password" name="password" autocomplete="new-password" placeholder="${smtp.hasPassword ? '已设置，留空不修改' : '未设置'}"></label>
         </div>
-        <label class="field"><span>发件人</span><input class="input" name="from" value="${smtp.from}" placeholder="VCard &lt;no-reply@example.com&gt;"></label>
+        <label class="field"><span>发件邮箱</span><input class="input" name="from" value="${smtp.from}" placeholder="no-reply@example.com"><small class="muted">发件人名称自动使用站点名称</small></label>
         <div class="row wrap"><button class="btn primary" type="submit">保存</button><button class="btn" type="button" data-smtp-test>${raw(icons.mail)}发送测试邮件</button>
           ${smtp.updatedAt ? html`<span class="small muted">更新于 ${fmtDate(smtp.updatedAt)}</span>` : ''}</div>
       </form>

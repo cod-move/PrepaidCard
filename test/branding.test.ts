@@ -9,6 +9,7 @@ import { buildServer } from '../src/http/server.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
 import { sniffIcon } from '../src/services/branding.ts';
+import { senderOf } from '../src/services/mailer.ts';
 import { testDb } from './db.ts';
 
 let app: FastifyInstance;
@@ -56,6 +57,13 @@ async function admin() {
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
 
 describe('site name and icon', () => {
+  it('signs emails with the site name, keeping the configured address', () => {
+    assert.deepEqual(senderOf('TGP <no-reply@example.com>', '卡多多'), { name: '卡多多', address: 'no-reply@example.com' });
+    assert.deepEqual(senderOf('no-reply@example.com', 'Acme'), { name: 'Acme', address: 'no-reply@example.com' });
+    assert.equal(senderOf('TGP <no-reply@example.com>', ''), 'TGP <no-reply@example.com>');
+    assert.equal(senderOf('not an address', 'Acme'), 'not an address');
+  });
+
   it('recognises icon formats by content', () => {
     assert.equal(sniffIcon(PNG), 'image/png');
     assert.equal(sniffIcon(Buffer.from('<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')), 'image/svg+xml');

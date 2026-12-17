@@ -142,6 +142,20 @@ export class ChannelService {
     }
     const chosen = (this.settings.get('channels')).defaultChannel;
     if (chosen && this.registry.issuable(chosen)) this.registry.setDefault(chosen);
+    await this.settleDefault();
+  }
+
+  /**
+   * When the default channel (DEFAULT_PROVIDER, or the one chosen in the admin console) does not exist or is
+   * disabled, use the first enabled channel in the admin's order instead of failing every new cardholder and
+   * card. Not saved: choosing a default in the admin console still wins.
+   */
+  private async settleDefault(): Promise<void> {
+    if (this.registry.issuable(this.registry.defaultNameOf())) return;
+    const order = new Map((await this.db.prepare('SELECT name, sort_order FROM channel_state').all() as unknown as { name: string; sort_order: number }[]).map((r) => [r.name, r.sort_order]));
+    const first = this.registry.names().filter((n) => this.registry.issuable(n))
+      .sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0) || a.localeCompare(b))[0];
+    if (first) this.registry.setDefault(first);
   }
 
   async list(): Promise<ChannelView[]> {
@@ -177,6 +191,7 @@ export class ChannelService {
     await this.saveState(name, { display_name: input.displayName });
     this.registry.set(adapter);
     this.registry.setEnabled(name, true);
+    await this.settleDefault();
     return this.get(name);
   }
 
@@ -215,6 +230,7 @@ export class ChannelService {
     if (!enabled && this.registry.defaultNameOf() === name) throw conflict('channel_is_default', '默认渠道不能停用，请先把其他渠道设为默认');
     await this.saveState(name, { enabled: enabled ? 1 : 0 });
     this.registry.setEnabled(name, enabled);
+    await this.settleDefault();
     return this.get(name);
   }
 

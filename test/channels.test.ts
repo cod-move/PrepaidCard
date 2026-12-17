@@ -134,6 +134,31 @@ describe('channel management', () => {
     assert.equal(services.providers.issuable('mock'), false);
     assert.equal(services.providers.issuable('mock-b'), true);
   });
+
+  it('falls back to the first enabled channel when DEFAULT_PROVIDER names no channel', async () => {
+    // DEFAULT_PROVIDER=airwallex with no env credentials; the only channel was added in the admin console.
+    const bootMissing = async () => {
+      app = await buildServer({
+        apiKey: 'k'.repeat(16), logger: false, webApp: { cookieSecure: false, devTools: true },
+        services: async () => (services = await buildServices(db, new ProviderRegistry([], 'airwallex'), undefined, { enableDevTools: true })),
+      });
+      await app.ready();
+    };
+    await bootMissing();
+    const a = await admin();
+    await ok(a('POST', '/admin/channels', { name: 'mock-hk', type: 'mock', displayName: 'HK' }), 201);
+    assert.equal(services.providers.defaultNameOf(), 'mock-hk');
+    assert.ok((await ok(a('GET', '/admin/channels'))).items.find((c: { name: string; isDefault: boolean }) => c.name === 'mock-hk').isDefault);
+
+    const u = await user();
+    const ch = await services.cardholders.create(u.id, { type: 'DELEGATE', email: u.email });
+    assert.equal(ch.provider, 'mock-hk');
+
+    // Same after a restart, without anyone choosing a default.
+    await bootMissing();
+    assert.equal(services.providers.defaultNameOf(), 'mock-hk');
+    assert.equal((await services.cardholders.active(u.id))?.id, ch.id);
+  });
 });
 
 describe('card products bound to a channel', () => {

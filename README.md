@@ -131,7 +131,7 @@ npm run typecheck
   - RFI 里的其它问题（证件复印件 `ID_COPY`、地址证明 `PROOF_OF_ADDRESS` 等）目前只显示给用户"请联系客服"，由运营在 Airwallex 后台处理。
   - Airwallex 的 RFI 接口需要 API Key 有 `risk.rfi:read` 权限；没有权限时查询失败会被忽略，用户只看到"发卡机构核验中"。
 - 实名持卡人升级或创建后，Airwallex 还要做身份筛查，期间状态为 `PENDING`（缺资料时为 `INCOMPLETE`），通过后变为 `READY` 才能开卡。状态变化靠 `issuing.cardholder.*` Webhook 通知；没收到时，用户开卡前会先向渠道查询一次最新状态，管理员也可在用户详情里点持卡人旁的"刷新"手动拉取。
-- 证件照片目前只保存在平台，渠道只收到身份字段和证件号码。如果某个渠道要求上传证件照片（Airwallex 的 `document_front_file_id` 等字段），需要在适配器里接上它的文件上传接口。
+- 同步实名到 Airwallex 时，会先把证件正面、背面照片上传到它的文件服务（`files.airwallex.com` / `files.sandbox.airwallex.com` 的 `/api/v1/files/upload`），再把返回的 `file_id` 填进持卡人的 `identification.document_front_file_id` / `document_back_file_id`。创建持卡人、升级为实名、后台"重新提交到渠道"都会带上。手持证件自拍和地址证明只留在平台（Airwallex 持卡人没有对应字段，需要时它会另外发起活体检测）。上传失败按同步失败记录，可在后台重新提交。API Key 需要有 Files 写权限。
 
 ## 查看卡号（安全 iframe）
 
@@ -296,7 +296,7 @@ Airwallex 至少投递一次、不保证顺序、失败会在约 3 天内指数�
 - [ ] 在沙箱确认这些文档没写清楚的地方：`card_transaction_event` Webhook 的 payload 结构（目前假设是 `data.object` 或 `data`）、金额的正负号约定、退款的事件形态、实时授权请求是否会重试或重复
 - [x] DELEGATE 持卡人只传 `email`、`mobile_number`（已按 Issuing 指南修正）
 - [ ] 在沙箱实测：DELEGATE 升级 INDIVIDUAL 时更新接口必填哪些字段、`issuing.cardholder.*` Webhook 是否带 `type`、`type` 字段何时变化
-- [ ] 确认 Airwallex 是否要求上传证件照片；需要的话在适配器里接文件上传接口，把平台保存的照片转过去（创建持卡人时的 `identification.document_front_file_id`，或回答 RFI 的 `ID_COPY` 问题）
+- [ ] Airwallex 回答 RFI 的 `ID_COPY` 问题时转交平台保存的证件照片（创建持卡人时已随身份上传证件正反面）
 - [ ] 在沙箱用 Simulation API 触发一次持卡人 RFI，核对活体链接的返回结构，并确认 API Key 有 `risk.rfi:read` 权限
 - [ ] 证件照片的保留期限和删除策略（按当地法规），以及审核员的权限划分（目前所有管理员都能审核）
 - [ ] 实时授权接口的部署：必须和上游网络延迟低（同区域部署），并监控耗时（日志里有 `ms` 字段）

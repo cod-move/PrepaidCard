@@ -175,12 +175,24 @@ export interface ListTransactionEventsParams {
   cursor?: string;
 }
 
+/** An ID document image from the platform's KYC, for issuers that take the images with the identity. */
+export interface IdentityDocumentImage {
+  side: 'FRONT' | 'BACK';
+  mime: string;
+  data: Buffer;
+}
+
 export interface CardIssuingProvider {
   readonly name: ProviderName;
 
   createCardholder(input: CreateCardholderInput): Promise<ProviderCardholder>;
   getCardholder(providerCardholderId: string): Promise<ProviderCardholder>;
   updateCardholder(providerCardholderId: string, input: UpdateCardholderInput): Promise<ProviderCardholder>;
+  /**
+   * Uploads an ID document image and returns the upstream file id to send as identification.frontFileId /
+   * backFileId (undefined: the issuer does not take this format). Absent: the issuer takes no images.
+   */
+  uploadIdentityDocument?(image: IdentityDocumentImage): Promise<string | undefined>;
 
   createCard(input: CreateCardInput): Promise<ProviderCard>;
   getCard(providerCardId: string): Promise<ProviderCard>;

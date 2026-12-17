@@ -5,6 +5,8 @@ import { AppError, conflict, notFound } from '../errors.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
 import type { CardholderIdentity, CardholderPolicy, CreateCardholderInput, IssuerRequest, ProviderCardholder, UpdateCardholderInput } from '../providers/types.ts';
 import type { KycIdentity } from './kyc.ts';
+
+type IdImage = { kind: 'ID_FRONT' | 'ID_BACK'; mime: string; data: Buffer };
 import type { UserService } from './users.ts';
 
 export interface Cardholder {
@@ -82,12 +84,39 @@ export class CardholderService {
   private readonly users: UserService;
   /** Platform KYC: the user's approved identity, or null. */
   private readonly identityOf: (userId: string) => Promise<KycIdentity | null>;
+  private readonly imagesOf: (userId: string) => Promise<IdImage[]>;
 
-  constructor(db: Db, providers: ProviderRegistry, users: UserService, identityOf: (userId: string) => Promise<KycIdentity | null> = async () => null) {
+  constructor(
+    db: Db,
+    providers: ProviderRegistry,
+    users: UserService,
+    identityOf: (userId: string) => Promise<KycIdentity | null> = async () => null,
+    /** The approved KYC's ID document images, uploaded to issuers that take them with the identity. */
+    imagesOf: (userId: string) => Promise<IdImage[]> = async () => [],
+  ) {
     this.db = db;
     this.providers = providers;
     this.users = users;
     this.identityOf = identityOf;
+    this.imagesOf = imagesOf;
+  }
+
+  /**
+   * The approved identity as a channel takes it. Channels that take ID images (uploadIdentityDocument) get
+   * the front and back uploaded first and their file ids in identification; a failed upload throws, so the
+   * sync is recorded as failed and can be resent.
+   */
+  private async providerIdentity(userId: string, identity: KycIdentity, channel: string): Promise<CardholderIdentity & { mobileNumber?: string }> {
+    const out = toProviderIdentity(identity);
+    const provider = this.providers.get(channel);
+    if (!provider.uploadIdentityDocument || !out.identification) return out;
+    const ids: { frontFileId?: string; backFileId?: string } = {};
+    for (const img of await this.imagesOf(userId)) {
+      const side = img.kind === 'ID_FRONT' ? 'FRONT' : 'BACK';
+      const fileId = await provider.uploadIdentityDocument({ side, mime: img.mime, data: img.data });
+      if (fileId) ids[side === 'FRONT' ? 'frontFileId' : 'backFileId'] = fileId;
+    }
+    return { ...out, identification: { ...out.identification, ...ids } };
   }
 
   /** Local view only (no upstream call). */
@@ -135,7 +164,7 @@ export class CardholderService {
     const out: { cardholder?: Cardholder; error?: string }[] = [];
     if (!await this.active(userId) && this.policyOf() !== 'DELEGATE') {
       try {
-        out.push({ cardholder: await this.create(userId, { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) }) });
+        out.push({ cardholder: await this.create(userId, { type: 'INDIVIDUAL', email, ...await this.providerIdentity(userId, identity, this.providers.defaultNameOf()) }) });
       } catch (err) {
         out.push({ error: (err instanceof Error ? err.message : String(err)).slice(0, 500) });
       }
@@ -207,7 +236,13 @@ export class CardholderService {
     const identity = await this.identityOf(userId);
     if (policy === 'INDIVIDUAL' && !identity) throw new AppError(403, 'kyc_required', '该发卡渠道只开实名卡，请先完成实名认证');
     if (!existing) {
-      return this.create(userId, identity && policy !== 'DELEGATE' ? { type: 'INDIVIDUAL', email, ...toProviderIdentity(identity) } : { type: 'DELEGATE', email }, channel);
+      return this.create(
+        userId,
+        identity && policy !== 'DELEGATE'
+          ? { type: 'INDIVIDUAL', email, ...await this.providerIdentity(userId, identity, channel ?? this.providers.defaultNameOf()) }
+          : { type: 'DELEGATE', email },
+        channel,
+      );
     }
     if (policy === 'DELEGATE' || existing.type !== 'DELEGATE' || !identity || existing.status === 'DISABLED') return existing;
     // A real-name user still on a non-personalized cardholder: get the upgrade done (or its latest
@@ -243,7 +278,7 @@ export class CardholderService {
       const retry = opts.resend && ch.type === 'INDIVIDUAL' && (ch.status === 'INCOMPLETE' || Boolean(ch.syncError));
       if (ch.type !== 'DELEGATE' && !retry) continue;
       try {
-        const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...toProviderIdentity(identity), type: 'INDIVIDUAL' });
+        const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...await this.providerIdentity(userId, identity, ch.provider), type: 'INDIVIDUAL' });
         await this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);
         out.push({ cardholder: await this.saveStatus(ch.id, upstream) });
       } catch (err) {
@@ -325,7 +360,7 @@ function fromRequests(requests: IssuerRequest[]): Partial<IssuerVerification> {
   };
 }
 
-/** Platform identity → what an upstream cardholder takes (document images stay on the platform). */
+/** Platform identity → what an upstream cardholder takes (images are added by providerIdentity). */
 function toProviderIdentity(i: KycIdentity): CardholderIdentity & { mobileNumber?: string } {
   const { identification, ...rest } = i;
   const { frontFileId: _f, backFileId: _b, ...doc } = identification;

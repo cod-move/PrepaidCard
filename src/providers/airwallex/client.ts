@@ -4,6 +4,8 @@ import { ProviderError } from '../types.ts';
 
 export interface AirwallexClientOptions {
   baseUrl: string;
+  /** File Service host (uploads). Default: the API host with api. replaced by files. (api.airwallex.com → files.airwallex.com). */
+  filesBaseUrl?: string;
   clientId: string;
   apiKey: string;
   /** Sent as x-api-version so upstream changes never surprise us. */
@@ -33,6 +35,13 @@ export function traceIdOf(headers: Headers, body: unknown): string | undefined {
   const v = b.trace_id ?? b.request_id ?? b.traceId;
   return typeof v === 'string' && v ? v.slice(0, 120) : undefined;
 }
+/** The File Service host for an API host: https://api.sandbox.airwallex.com → https://files.sandbox.airwallex.com. */
+export function filesHostOf(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  if (u.hostname.startsWith('api.')) u.hostname = 'files.' + u.hostname.slice(4);
+  return u.origin;
+}
+
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 /** Airwallex tokens last 30 minutes; used when expires_at can't be parsed. */
 const FALLBACK_TOKEN_TTL_MS = 25 * 60_000;
@@ -40,6 +49,7 @@ const FALLBACK_TOKEN_TTL_MS = 25 * 60_000;
 export class AirwallexClient {
   private readonly opts: Required<Omit<AirwallexClientOptions, 'apiVersion' | 'onBehalfOf'>> &
     Pick<AirwallexClientOptions, 'apiVersion' | 'onBehalfOf'>;
+
   private token: { value: string; expiresAt: number } | undefined;
   private tokenInFlight: Promise<string> | undefined;
 
@@ -50,6 +60,7 @@ export class AirwallexClient {
       now: Date.now,
       ...options,
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
+      filesBaseUrl: (options.filesBaseUrl ?? filesHostOf(options.baseUrl)).replace(/\/+$/, ''),
     };
   }
 
@@ -61,13 +72,25 @@ export class AirwallexClient {
     return this.request<T>('POST', path, body ?? {});
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, query?: Query, isRetry = false): Promise<T> {
+  /**
+   * POST /api/v1/files/upload on the File Service (multipart, field file, at most 20 MB). The returned
+   * file_id is what other endpoints take, e.g. a cardholder's identification.document_front_file_id.
+   */
+  upload(file: { data: Buffer; filename: string; contentType: string }, notes?: string): Promise<{ file_id: string }> {
+    const form = new FormData();
+    form.set('file', new Blob([new Uint8Array(file.data)], { type: file.contentType }), file.filename);
+    if (notes) form.set('notes', notes.slice(0, 50));
+    return this.request('POST', '/api/v1/files/upload', form, undefined, false, this.opts.filesBaseUrl);
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown, query?: Query, isRetry = false, base = this.opts.baseUrl): Promise<T> {
     const token = await this.getToken();
-    const url = new URL(this.opts.baseUrl + path);
+    const url = new URL(base + path);
+    const form = body instanceof FormData;
     for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
 
     const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (body !== undefined && !form) headers['Content-Type'] = 'application/json';
     if (this.opts.apiVersion) headers['x-api-version'] = this.opts.apiVersion;
     if (this.opts.onBehalfOf) headers['x-on-behalf-of'] = this.opts.onBehalfOf;
 
@@ -76,7 +99,7 @@ export class AirwallexClient {
       res = await this.opts.fetchImpl(url, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: body === undefined ? undefined : form ? body : JSON.stringify(body),
         signal: AbortSignal.timeout(this.opts.timeoutMs),
       });
     } catch (cause) {
@@ -86,7 +109,7 @@ export class AirwallexClient {
     if (res.status === 401 && !isRetry) {
       // Token revoked/expired early: drop it and retry exactly once.
       this.token = undefined;
-      return this.request<T>(method, path, body, query, true);
+      return this.request<T>(method, path, body, query, true, base);
     }
 
     const text = await res.text();

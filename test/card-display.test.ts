@@ -10,7 +10,7 @@ import { buildServer } from '../src/http/server.ts';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
 import { MockAdapter } from '../src/providers/mock/adapter.ts';
 import { ProviderRegistry } from '../src/providers/registry.ts';
-import { ProviderError } from '../src/providers/types.ts';
+import { ProviderError, type CardIssuingProvider, type IdentityDocumentImage } from '../src/providers/types.ts';
 
 let app: FastifyInstance;
 let services: Services;
@@ -335,6 +335,49 @@ describe('non-personalized by default, platform-level real-name verification', (
     // A READY real-name cardholder has nothing to re-send.
     await services.db.prepare("UPDATE cardholders SET status = 'READY' WHERE id = ?").run(holder.id);
     assert.deepEqual((await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json().sync, []);
+  });
+
+  it('uploads the ID images to channels that take them, and sends their file ids with the identity', async () => {
+    const uploads: IdentityDocumentImage[] = [];
+    const issuer: CardIssuingProvider = mock;
+    issuer.uploadIdentityDocument = async (img) => { uploads.push(img); return `file_${img.side.toLowerCase()}`; };
+    const created: unknown[] = [];
+    const create = mock.createCardholder.bind(mock);
+    mock.createCardholder = async (input) => { created.push(input); return create(input); };
+    const updated: unknown[] = [];
+    const update = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async (pid, input) => { updated.push(input); return update(pid, input); };
+    const a = await adminClient();
+    const approve = async (c: Awaited<ReturnType<typeof signedUp>>['c']) => {
+      await c('POST', '/kyc', kycBody());
+      const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+      return (await a('POST', `/admin/api/kyc/${id}/approve`)).json();
+    };
+
+    // No cardholder yet: approval creates the real-name one with the images.
+    const fresh = await signedUp();
+    assert.equal((await approve(fresh.c)).sync[0].error, undefined);
+    assert.deepEqual(uploads.map((u) => [u.side, u.mime, u.data.toString('base64')]), [['FRONT', 'image/jpeg', JPEG], ['BACK', 'image/png', PNG]]);
+    const ident = (created[0] as { identification: Record<string, unknown> }).identification;
+    assert.equal(ident.frontFileId, 'file_front');
+    assert.equal(ident.backFileId, 'file_back');
+    assert.equal(ident.number, 'X1234567');
+
+    // A non-personalized cardholder already: the upgrade carries them too.
+    const holder = await signedUp();
+    await holder.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    await holder.c('POST', '/cards', { currency: 'USD', amount: 1_000 });
+    uploads.length = 0;
+    await approve(holder.c);
+    assert.equal(uploads.length, 2);
+    assert.equal((updated[0] as { identification: Record<string, unknown> }).identification.frontFileId, 'file_front');
+
+    // A failed upload fails that channel's sync (recorded, can be resent), not the approval.
+    issuer.uploadIdentityDocument = async () => { throw new ProviderError({ provider: 'mock', message: 'file service down', retryable: true }); };
+    const third = await signedUp();
+    const r = await approve(third.c);
+    assert.equal(r.submission.status, 'APPROVED');
+    assert.match(r.sync[0].error, /file service down/);
   });
 
   it('real-name users never get another non-personalized card: issue waits for the upgrade, read upstream', async () => {

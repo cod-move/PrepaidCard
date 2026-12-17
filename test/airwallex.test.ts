@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
+import { filesHostOf } from '../src/providers/airwallex/client.ts';
 import { toCreateCardBody, toCreateCardholderBody, toUpdateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
 import { stateCode } from '../src/domain/regions.ts';
 import { signAirwallexWebhook } from '../src/providers/airwallex/webhook.ts';
@@ -30,6 +31,52 @@ function adapter(fetchImpl: typeof fetch) {
     fetchImpl,
   });
 }
+
+describe('Airwallex ID document upload', () => {
+  it('derives the File Service host from the API host', () => {
+    assert.equal(filesHostOf('https://api.sandbox.airwallex.com/'), 'https://files.sandbox.airwallex.com');
+    assert.equal(filesHostOf('https://api.airwallex.com'), 'https://files.airwallex.com');
+    assert.equal(filesHostOf('http://localhost:9999/x'), 'http://localhost:9999');
+  });
+
+  it('uploads an image as multipart to the File Service and returns its file_id', async () => {
+    const { impl, calls } = fakeFetch((url) => url.includes('/authentication/login')
+      ? { status: 201, body: { token: 'tok', expires_at: new Date(Date.now() + 1_800_000).toISOString() } }
+      : { status: 201, body: { file_id: 'file_abc', filename: 'id-front.jpg', size: 4, object_type: 'file' } });
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const id = await adapter(impl).uploadIdentityDocument({ side: 'FRONT', mime: 'image/jpeg', data: jpeg });
+    assert.equal(id, 'file_abc');
+    const up = calls.find((c) => c.url.includes('/files/upload'))!;
+    assert.equal(up.url, 'https://files.sandbox.airwallex.com/api/v1/files/upload');
+    assert.equal(up.init.method, 'POST');
+    const headers = up.init.headers as Record<string, string>;
+    assert.equal(headers.Authorization, 'Bearer tok');
+    assert.equal(headers['Content-Type'], undefined, 'fetch sets the multipart boundary');
+    const form = up.init.body as FormData;
+    const file = form.get('file') as File;
+    assert.equal(file.name, 'id-front.jpg');
+    assert.equal(file.type, 'image/jpeg');
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), jpeg);
+    assert.equal(form.get('notes'), 'ID document front');
+  });
+
+  it('skips formats the File Service does not take', async () => {
+    const { impl, calls } = fakeFetch(() => ({ status: 500, body: {} }));
+    assert.equal(await adapter(impl).uploadIdentityDocument({ side: 'BACK', mime: 'image/webp', data: Buffer.from('RIFF') }), undefined);
+    assert.equal(calls.length, 0);
+  });
+
+  it('sends the file ids in the cardholder identification', () => {
+    const body = toCreateCardholderBody({
+      type: 'INDIVIDUAL', email: 'a@b.c', name: { firstName: 'San', lastName: 'Zhang' }, dateOfBirth: '1990-02-03', nationality: 'US',
+      address: { line1: '1 Main St', city: 'NYC', state: 'NY', postcode: '10001', country: 'US' },
+      identification: { type: 'ID_CARD', number: 'X1', country: 'US', expiryDate: '2099-01-01', frontFileId: 'file_f', backFileId: 'file_b' },
+      screeningConsent: true,
+    });
+    assert.equal(body.individual?.identification?.document_front_file_id, 'file_f');
+    assert.equal(body.individual?.identification?.document_back_file_id, 'file_b');
+  });
+});
 
 describe('Airwallex trace ids', () => {
   it('puts the trace id of a failed request in the error', async () => {

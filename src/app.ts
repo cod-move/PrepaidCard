@@ -103,7 +103,7 @@ export async function buildServices(db: Db, providers: ProviderRegistry, logger?
   const users = new UserService(db);
   const wallet = new WalletService(db, fees);
   const kyc = new KycService(db, box);
-  const cardholders = new CardholderService(db, providers, users, (userId) => kyc.approvedIdentity(userId));
+  const cardholders = new CardholderService(db, providers, users, (userId) => kyc.approvedIdentity(userId), (userId) => kyc.approvedDocumentImages(userId));
   const coupons = new CouponService(db);
   // Registers itself on the wallet: every fee a referred user pays credits their referrer's commission.
   const referrals = new ReferralService(db, wallet);

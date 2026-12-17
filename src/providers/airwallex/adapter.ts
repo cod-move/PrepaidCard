@@ -5,6 +5,7 @@ import {
   type CardIssuingProvider,
   type CreateCardInput,
   type CreateCardholderInput,
+  type IdentityDocumentImage,
   type IssuerRequest,
   type ListTransactionEventsParams,
   type NormalizedEvent,
@@ -37,6 +38,9 @@ import {
   type AwxSensitiveDetails,
 } from './mapper.ts';
 import { normalizeAirwallexEvent, verifyAirwallexWebhook } from './webhook.ts';
+
+/** Image types the File Service accepts, with the file extension to name them by. */
+const UPLOAD_EXTENSIONS: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/bmp': 'bmp', 'image/tiff': 'tiff', 'image/heic': 'heic' };
 
 export interface AirwallexAdapterOptions extends AirwallexClientOptions {
   /** Channel name (default 'airwallex'); use distinct names to run several Airwallex accounts. */
@@ -143,6 +147,18 @@ export class AirwallexAdapter implements CardIssuingProvider {
   /** GET /issuing/config: authenticates and checks the account has Issuing access. */
   async testConnection(): Promise<void> {
     await this.client.get(`${BASE}/config`);
+  }
+
+  /**
+   * File Service upload of an ID image, for identification.document_front_file_id / document_back_file_id.
+   * Airwallex takes JPG, PNG, BMP, TIFF, HEIC (and PDF) up to 20 MB, not WEBP: a WEBP image is not sent.
+   */
+  async uploadIdentityDocument(image: IdentityDocumentImage): Promise<string | undefined> {
+    const ext = UPLOAD_EXTENSIONS[image.mime];
+    if (!ext) return undefined;
+    const side = image.side === 'FRONT' ? 'front' : 'back';
+    const { file_id: fileId } = await this.client.upload({ data: image.data, filename: `id-${side}.${ext}`, contentType: image.mime }, `ID document ${side}`);
+    return fileId;
   }
 
   async createCardholder(input: CreateCardholderInput): Promise<ProviderCardholder> {

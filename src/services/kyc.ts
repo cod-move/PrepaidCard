@@ -1,7 +1,8 @@
 // Platform-level real-name verification (KYC). The platform owns the identity and the ID document
 // images, and staff review them here. An approved identity is then pushed to every upstream issuer
 // (CardholderService.syncIdentity), so adding a second channel needs no new KYC from users.
-// Identity JSON and images are sealed at rest (AES-256-GCM); images are only decrypted for admins.
+// Identity JSON and images are sealed at rest (AES-256-GCM); images are only decrypted for admins and,
+// for issuers that take them with the identity (Airwallex), to upload the ID document's front and back.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { nowIso, type Db } from '../db/database.ts';
@@ -183,6 +184,19 @@ export class KycService {
       .prepare(`SELECT identity_sealed FROM kyc_submissions WHERE user_id = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC LIMIT 1`)
       .get(userId) as { identity_sealed: string } | undefined;
     return row ? (JSON.parse(this.box.open(row.identity_sealed)) as KycIdentity) : null;
+  }
+
+  /** The ID document images (front, back) of the user's approved submission, for issuers that take them. */
+  async approvedDocumentImages(userId: string): Promise<{ kind: 'ID_FRONT' | 'ID_BACK'; mime: string; data: Buffer }[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT d.kind, d.mime, d.data_sealed FROM kyc_documents d
+         WHERE d.kind IN ('ID_FRONT', 'ID_BACK') AND d.submission_id = (
+           SELECT id FROM kyc_submissions WHERE user_id = ? AND status = 'APPROVED' ORDER BY reviewed_at DESC LIMIT 1)
+         ORDER BY d.created_at, d.seq`,
+      )
+      .all(userId) as unknown as { kind: 'ID_FRONT' | 'ID_BACK'; mime: string; data_sealed: Uint8Array }[];
+    return rows.map((r) => ({ kind: r.kind, mime: r.mime, data: this.box.openBytes(r.data_sealed) }));
   }
 
   /** Full identity, for reviewers only. */

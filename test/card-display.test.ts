@@ -300,6 +300,43 @@ describe('non-personalized by default, platform-level real-name verification', (
     assert.equal(retry.sync[0].cardholder.syncError, null);
   });
 
+  it('admin re-send: creates the cardholder approval could not, and retries an incomplete real-name one', async () => {
+    const { c } = await signedUp();
+    await c('POST', '/kyc', kycBody());
+    const a = await adminClient();
+    const id = (await a('GET', '/admin/api/kyc?status=PENDING')).json().items[0].id;
+    const userId = (await services.kyc.get(id)).userId;
+    assert.equal((await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json().error.code, 'kyc_not_approved');
+
+    // Approval could not create the cardholder (issuer down): nothing upstream yet.
+    const create = mock.createCardholder.bind(mock);
+    mock.createCardholder = async () => { throw new ProviderError({ provider: 'mock', message: 'upstream down', retryable: true }); };
+    const r = (await a('POST', `/admin/api/kyc/${id}/approve`)).json();
+    assert.match(r.sync[0].error, /upstream down/);
+    assert.equal((await services.cardholders.listByUser(userId)).length, 0);
+    mock.createCardholder = create;
+
+    const resent = (await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json();
+    assert.equal(resent.sync.length, 1);
+    assert.equal(resent.sync[0].cardholder.type, 'INDIVIDUAL');
+    const holder = resent.sync[0].cardholder;
+
+    // The issuer asks for more (INCOMPLETE): re-sending pushes the identity to that real-name cardholder again.
+    await services.db.prepare("UPDATE cardholders SET status = 'INCOMPLETE' WHERE id = ?").run(holder.id);
+    const sent: unknown[] = [];
+    const update = mock.updateCardholder.bind(mock);
+    mock.updateCardholder = async (pid, input) => { sent.push(input); return update(pid, input); };
+    const again = (await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json();
+    mock.updateCardholder = update;
+    assert.equal(sent.length, 1);
+    assert.equal(again.sync[0].cardholder.id, holder.id);
+    assert.equal(again.sync[0].error, undefined);
+
+    // A READY real-name cardholder has nothing to re-send.
+    await services.db.prepare("UPDATE cardholders SET status = 'READY' WHERE id = ?").run(holder.id);
+    assert.deepEqual((await a('POST', `/admin/api/users/${userId}/kyc-sync`)).json().sync, []);
+  });
+
   it('real-name users never get another non-personalized card: issue waits for the upgrade, read upstream', async () => {
     const { c } = await signedUp();
     await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });

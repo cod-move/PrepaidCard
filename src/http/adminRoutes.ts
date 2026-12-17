@@ -224,10 +224,14 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     const { id } = idParam.parse(req.params);
     return { cardholder: await s.cardholders.refresh(id) };
   });
+  // Re-send an approved identity: create the cardholder on the default channel if missing, upgrade DELEGATEs,
+  // and retry INDIVIDUAL cardholders that are INCOMPLETE or failed to sync.
   app.post('/users/:id/kyc-sync', async (req) => {
     const { id } = idParam.parse(req.params);
-    const sync = await s.cardholders.syncIdentity(id);
-    await audit(req, 'kyc.sync', { type: 'user', id }, { results: sync.map((r) => ({ provider: r.cardholder.provider, error: r.error ?? null })) });
+    const user = await s.users.get(id);
+    if ((await s.kyc.state(id)).status !== 'APPROVED') throw new AppError(409, 'kyc_not_approved', '该用户的实名还未通过，不能提交到渠道');
+    const sync = await s.cardholders.startVerification(id, user.email, { resend: true });
+    await audit(req, 'kyc.sync', { type: 'user', id }, { results: sync.map((r) => ({ provider: r.cardholder?.provider ?? null, error: r.error ?? null })) });
     return { sync };
   });
 

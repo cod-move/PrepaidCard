@@ -65,6 +65,8 @@ button, input, select { font: inherit; color: inherit; }
 .small { font-size: 13px; }
 .mono { font-family: var(--mono); letter-spacing: .02em; }
 .hidden { display: none !important; }
+/* hidden always wins over component display rules (.field is display: grid, etc.) */
+[hidden] { display: none !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 .boot { min-height: 100dvh; display: grid; place-items: center; }
@@ -365,6 +367,8 @@ a.vcard:hover { transform: translateY(-3px); box-shadow: 0 20px 40px rgba(15, 23
 dialog.sheet {
   width: min(520px, calc(100vw - 32px)); max-height: min(88dvh, 760px); padding: 0; border: none; border-radius: 18px;
   background: var(--surface); color: var(--text); box-shadow: 0 24px 60px rgba(0,0,0,.25); overflow: hidden;
+  /* clip: not scrollable even by focus or script, so only .sheet-body ever scrolls */
+  overflow: clip;
 }
 dialog.sheet[open] { display: flex; flex-direction: column; animation: pop .18s ease-out; }
 dialog.sheet::backdrop { background: rgba(15, 23, 42, .45); backdrop-filter: blur(2px); }
@@ -487,7 +491,8 @@ dialog.sheet > form { display: flex; flex-direction: column; flex: 1 1 auto; min
 .bad-text { color: var(--danger); }
 .form-section { font-size: 14px; margin: 8px 0 -4px; }
 .doc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; }
-.doc-slot { display: grid; gap: 6px; cursor: pointer; }
+/* position: relative keeps the hidden file input inside the scrolling body: otherwise focusing it scrolls the dialog itself */
+.doc-slot { position: relative; display: grid; gap: 6px; cursor: pointer; }
 .doc-slot[hidden] { display: none; }
 .doc-preview {
   display: grid; place-items: center; aspect-ratio: 3 / 2; border: 1.5px dashed var(--border); border-radius: var(--radius-sm);

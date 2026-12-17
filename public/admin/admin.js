@@ -250,7 +250,7 @@ async function userDetailPage(root, [id], stale) {
         <div><dt>注册时间</dt><dd>${fmtDate(u.createdAt, false)}</dd></div>
         <div><dt>实名认证</dt><dd>${d.kyc[0] ? html`<a href="#/kyc/${d.kyc[0].id}">${pill(KYC[d.kyc[0].status])}</a> ${d.kyc[0].fullName}` : '未提交'}</dd></div>
         <div><dt>渠道持卡人</dt><dd>${d.cardholders.length ? d.cardholders.map((c) => html`<div>${holderText(c)}${c.status !== 'DELETED' ? html` <button class="btn ghost sm" data-holder-refresh="${c.id}" title="从渠道拉取最新状态">刷新</button>` : ''}</div>`) : '未开卡'}
-          ${d.kyc[0]?.status === 'APPROVED' && d.cardholders.some((c) => c.type === 'DELEGATE' && c.status !== 'DELETED') ? html`<button class="btn ghost sm" data-kyc-sync>同步实名到渠道</button>` : ''}</dd></div>
+          ${d.kyc[0]?.status === 'APPROVED' ? html`<button class="btn ghost sm" data-kyc-sync title="把已通过的实名资料重新提交给发卡渠道">重新提交到渠道</button>` : ''}</dd></div>
         <div><dt>二次验证</dt><dd>${[u.totpEnabled ? '身份验证器' : '', u.securityPasswordEnabled ? '二次密码' : '', '邮箱验证码'].filter(Boolean).join(' / ')}</dd></div>
         <div><dt>上级</dt><dd>${d.referral.referrer ? html`<a href="#/users/${d.referral.referrer.id}">${d.referral.referrer.email}</a> <small class="muted">${fmtDate(d.referral.referredAt, false)} 起</small>` : '无'}
           <button class="btn ghost sm" data-referral>修改</button></dd></div>
@@ -372,7 +372,7 @@ async function userDetailPage(root, [id], stale) {
     const r = await adminApi('POST', `/users/${id}/kyc-sync`);
     syncToast(r.sync);
     rerender();
-  }));
+  }).catch((e) => toast(e.message, 'error')));
   bindRuleDelete(root);
 }
 
@@ -389,7 +389,7 @@ const HOLDER_POLICY = {
 const holderText = (c) => html`<span class="code-chip">${c.provider}</span> ${c.type === 'INDIVIDUAL' ? '实名' : '不记名'}${c.type === 'DELEGATE' && c.upgradeRequestedAt ? '（升级审核中）' : ''} · ${c.status}${c.syncError ? html` <span class="small bad-text" title="${c.syncError}">同步失败</span>` : ''}`;
 function syncToast(sync) {
   const failed = sync.filter((r) => r.error);
-  if (!sync.length) toast('该用户还没有渠道持卡人，开卡时会直接以实名创建', 'info', 4000);
+  if (!sync.length) toast('渠道上已是实名持卡人，没有需要重新提交的', 'info', 4000);
   else if (failed.length) toast(`${failed.length} 个渠道同步失败：${failed[0].error}`, 'error', 6000);
   else toast(`已同步到 ${sync.length} 个渠道，等待发卡机构审核`, 'success');
 }
@@ -429,7 +429,7 @@ async function kycDetailPage(root, [id], stale) {
     <div class="page-head"><div><h1>${k.fullName}</h1><p class="sub row wrap">${pill(KYC[k.status])}<a href="#/users/${u.id}">${u.email}</a>
       <span class="muted small">提交于 ${fmtDate(k.createdAt)}</span></p></div>
       ${k.status === 'PENDING' ? html`<div class="row wrap"><button class="btn danger" data-reject>驳回</button><button class="btn primary" data-approve>${raw(icons.check)}审核通过</button></div>` : ''}
-      ${k.status === 'APPROVED' ? html`<div class="row wrap"><button class="btn danger" data-revoke>撤销实名</button></div>` : ''}</div>
+      ${k.status === 'APPROVED' ? html`<div class="row wrap"><button class="btn" data-kyc-sync>${raw(icons.refresh)}重新提交到渠道</button><button class="btn danger" data-revoke>撤销实名</button></div>` : ''}</div>
     ${k.status === 'REJECTED' ? html`<div class="banner warn">${raw(icons.alert)}<div class="grow">已于 ${fmtDate(k.reviewedAt)} 驳回：${k.rejectReason}</div></div>` : ''}
     ${k.status === 'REVOKED' ? html`<div class="banner warn">${raw(icons.alert)}<div class="grow">已于 ${fmtDate(k.reviewedAt)} 撤销：${k.rejectReason}。用户需要重新提交资料。</div></div>` : ''}
     ${k.status === 'APPROVED' ? d.cardholders.filter((c) => c.syncError).map((c) => html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>同步到 ${c.provider} 失败</b><div class="small wrap">${c.syncError}</div>
@@ -476,6 +476,12 @@ async function kycDetailPage(root, [id], stale) {
       .catch(() => { btn.textContent = '加载失败'; });
   }
 
+  const resync = $('[data-kyc-sync]', root);
+  resync?.addEventListener('click', () => withBusy(resync, async () => {
+    const r = await adminApi('POST', `/users/${u.id}/kyc-sync`);
+    syncToast(r.sync);
+    rerender();
+  }).catch((e) => toast(e.message, 'error')));
   const ap = $('[data-approve]', root);
   ap?.addEventListener('click', async () => {
     const ok = await confirmSheet({ title: '审核通过', message: `确认 ${k.fullName} 的身份信息与证件一致？通过后将同步到所有发卡渠道，之后新开的卡为实名卡。`, confirmLabel: '确认通过' });
@@ -1492,7 +1498,7 @@ async function emailsPage(root, _p, stale) {
 }
 
 const ACTION = {
-  'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '同步实名到渠道',
+  'kyc.view': '查看实名资料', 'kyc.view_document': '查看证件照片', 'kyc.approve': '实名通过', 'kyc.reject': '实名驳回', 'kyc.revoke': '撤销实名', 'kyc.sync': '重新提交实名到渠道',
   'wallet.adjust': '调整余额', 'user.disable': '停用用户', 'user.enable': '启用用户', 'card.freeze': '冻结卡片', 'card.unfreeze': '解冻卡片', 'card.close': '注销卡片', 'card.limits': '调整卡片额度', 'card.delete': '删除失败卡片', 'coupon.create': '新建优惠券', 'coupon.update': '修改优惠券', 'coupon.enable': '启用优惠券', 'coupon.disable': '停用优惠券', 'user.referral': '修改分佣设置', 'settings.branding': '修改站点名称 / 图标',
   'transaction.resolve': '处理交易', 'product.create': '新建产品', 'product.update': '修改产品', 'fee_rule.upsert': '设置费率', 'fee_rule.delete': '删除费率',
   'user.max_cards': '设置卡片上限', 'deposit.mark_paid': '手动确认充值', 'settings.smtp': '修改 SMTP', 'settings.smtp_test': '发送测试邮件',

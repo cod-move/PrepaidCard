@@ -128,7 +128,7 @@ export class CardholderService {
    * check starts now, not on the first card (create an INDIVIDUAL cardholder, or upgrade the DELEGATE).
    * Never throws; returns the error text instead.
    */
-  async startVerification(userId: string, email: string): Promise<{ cardholder?: Cardholder; error?: string }[]> {
+  async startVerification(userId: string, email: string, opts: { resend?: boolean } = {}): Promise<{ cardholder?: Cardholder; error?: string }[]> {
     this.issuerCache.delete(userId);
     const identity = await this.identityOf(userId);
     if (!identity) return [];
@@ -140,7 +140,7 @@ export class CardholderService {
         out.push({ error: (err instanceof Error ? err.message : String(err)).slice(0, 500) });
       }
     }
-    return [...out, ...(await this.syncIdentity(userId))];
+    return [...out, ...(await this.syncIdentity(userId, opts))];
   }
 
   /** Cardholder type a channel creates (default: the default channel). */
@@ -230,12 +230,18 @@ export class CardholderService {
    * their non-personalized form). Channels without a cardholder get an INDIVIDUAL one on first issue.
    * Failures are recorded per cardholder and returned, never thrown, so one channel cannot block another.
    */
-  async syncIdentity(userId: string): Promise<{ cardholder: Cardholder; error?: string }[]> {
+  /**
+   * Push the approved identity to the user's DELEGATE cardholders (upgrade to INDIVIDUAL). With resend (the
+   * admin's "重新提交到渠道"), also to INDIVIDUAL cardholders the issuer marked INCOMPLETE or whose last sync failed.
+   */
+  async syncIdentity(userId: string, opts: { resend?: boolean } = {}): Promise<{ cardholder: Cardholder; error?: string }[]> {
     const identity = await this.identityOf(userId);
     if (!identity) return [];
     const out: { cardholder: Cardholder; error?: string }[] = [];
     for (const ch of await this.listByUser(userId)) {
-      if (ch.type !== 'DELEGATE' || ch.status === 'DELETED' || ch.status === 'DISABLED' || this.policyOf(ch.provider) === 'DELEGATE') continue;
+      if (ch.status === 'DELETED' || ch.status === 'DISABLED' || this.policyOf(ch.provider) === 'DELEGATE') continue;
+      const retry = opts.resend && ch.type === 'INDIVIDUAL' && (ch.status === 'INCOMPLETE' || Boolean(ch.syncError));
+      if (ch.type !== 'DELEGATE' && !retry) continue;
       try {
         const upstream = await this.providers.get(ch.provider).updateCardholder(ch.providerCardholderId, { ...toProviderIdentity(identity), type: 'INDIVIDUAL' });
         await this.db.prepare('UPDATE cardholders SET upgrade_requested_at = ?, sync_error = NULL WHERE id = ?').run(nowIso(), ch.id);

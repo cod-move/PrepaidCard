@@ -25,16 +25,55 @@ export function html(strings, ...values) {
   return new Safe(out);
 }
 
+// ---------- language ----------
+// Simplified Chinese is the source language: the text in the code is the key, and the zh-TW and en
+// dictionaries (./i18n/<lang>.js) map it to their translation. A missing entry shows the source text.
+// The admin console stays in Simplified Chinese.
+export const LANGS = [['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['en', 'English']];
+function pickLang() {
+  if (location.pathname.startsWith('/admin')) return 'zh-CN';
+  try {
+    const saved = localStorage.getItem('lang');
+    if (LANGS.some(([code]) => code === saved)) return saved;
+  } catch { /* storage blocked */ }
+  for (const l of navigator.languages ?? [navigator.language]) {
+    const x = String(l).toLowerCase();
+    if (x.startsWith('zh')) return /tw|hk|mo|hant/.test(x) ? 'zh-TW' : 'zh-CN';
+    if (x.startsWith('en')) return 'en';
+  }
+  return 'en';
+}
+export const lang = pickLang();
+const dict = lang === 'zh-CN' ? {} : (await import(`./i18n/${lang}.js`)).default;
+document.documentElement.lang = lang;
+/** Switches the language; the page reloads so that every text, including module-level ones, follows. */
+export function setLang(code) {
+  try { localStorage.setItem('lang', code); } catch { /* storage blocked */ }
+  location.reload();
+}
+const fill = (s, args, fmt) => (args.length ? s.replace(/\{(\d+)\}/g, (_m, i) => fmt(args[i])) : s);
+/** Translated plain text; {0}, {1}… take the arguments. */
+export const $t = (key, ...args) => fill(dict[key] ?? key, args, (v) => (v === null || v === undefined ? '' : String(v)));
+/** Translated text inside html``: the arguments are escaped like any interpolation (html``/raw() kept). */
+export const $h = (key, ...args) => {
+  const tr = dict[key];
+  const text = tr === undefined ? key : tr.replace(/&(?!#?\w+;)/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return new Safe(fill(text, args, renderValue));
+};
+
 export const $ = (sel, root = document) => root.querySelector(sel);
 
 // Site name and icon, written into the page by the server (admin console → 系统设置 → 站点).
 const meta = (name) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content') ?? '';
 export const site = { name: meta('site-name') || 'VCard', icon: meta('site-icon') };
 
-/** The header brand: the uploaded icon (else the given built-in one) and the site name. */
-export const brandHtml = (fallbackIcon, suffix = '') => html`<div class="brand">${site.icon
-  ? html`<span class="brand-logo custom"><img src="${site.icon}" alt=""></span>`
-  : html`<span class="brand-logo">${raw(fallbackIcon)}</span>`}<span class="brand-name">${site.name}${suffix}</span></div>`;
+/** The header brand: the uploaded icon (else the given built-in one) and the site name; a link when href is given. */
+export const brandHtml = (fallbackIcon, suffix = '', href = '') => {
+  const inner = html`${site.icon
+    ? html`<span class="brand-logo custom"><img src="${site.icon}" alt=""></span>`
+    : html`<span class="brand-logo">${raw(fallbackIcon)}</span>`}<span class="brand-name">${site.name}${suffix}</span>`;
+  return href ? html`<a class="brand" href="${href}">${inner}</a>` : html`<div class="brand">${inner}</div>`;
+};
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 // ---------- API ----------
@@ -47,22 +86,22 @@ export class ApiError extends Error {
 }
 
 const FRIENDLY = {
-  email_taken: '该邮箱已注册',
-  insufficient_funds: '钱包余额不足',
-  cardholder_not_ready: '发卡机构正在审核持卡人信息，通过后即可开卡（通常几分钟），请稍后再试',
-  cardholder_exists: '已提交过身份认证',
-  card_terminal: '卡片已注销',
-  card_not_issued: '卡片尚未开通',
-  upstream_pending: '发卡渠道响应超时，请稍后重试',
-  upstream_unavailable: '发卡渠道暂时不可用，请稍后重试',
-  not_found: '内容不存在或已被删除',
-  email_not_verified: '请先验证邮箱',
-  invalid_code: '验证码错误',
-  code_expired: '验证码已过期，请重新获取',
-  code_locked: '错误次数过多，请重新获取验证码',
-  rate_limited: '操作过于频繁，请稍后再试',
-  account_disabled: '账户已被停用，请联系客服',
-  forbidden: '没有权限',
+  email_taken: $t("该邮箱已注册"),
+  insufficient_funds: $t("钱包余额不足"),
+  cardholder_not_ready: $t("发卡机构正在审核持卡人信息，通过后即可开卡（通常几分钟），请稍后再试"),
+  cardholder_exists: $t("已提交过身份认证"),
+  card_terminal: $t("卡片已注销"),
+  card_not_issued: $t("卡片尚未开通"),
+  upstream_pending: $t("发卡渠道响应超时，请稍后重试"),
+  upstream_unavailable: $t("发卡渠道暂时不可用，请稍后重试"),
+  not_found: $t("内容不存在或已被删除"),
+  email_not_verified: $t("请先验证邮箱"),
+  invalid_code: $t("验证码错误"),
+  code_expired: $t("验证码已过期，请重新获取"),
+  code_locked: $t("错误次数过多，请重新获取验证码"),
+  rate_limited: $t("操作过于频繁，请稍后再试"),
+  account_disabled: $t("账户已被停用，请联系客服"),
+  forbidden: $t("没有权限"),
 };
 
 /** Web app API (/app/api). */
@@ -71,7 +110,7 @@ export const api = (method, path, body) => request('/app/api', method, path, bod
 export const adminApi = (method, path, body) => request('/admin/api', method, path, body);
 
 async function request(base, method, path, body) {
-  const init = { method, credentials: 'same-origin', headers: { Accept: 'application/json' } };
+  const init = { method, credentials: 'same-origin', headers: { Accept: 'application/json', 'Accept-Language': lang } };
   if (method !== 'GET') {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body ?? {});
@@ -80,13 +119,13 @@ async function request(base, method, path, body) {
   try {
     res = await fetch(`${base}${path}`, init);
   } catch {
-    throw new ApiError(0, 'network', '网络连接失败，请检查网络');
+    throw new ApiError(0, 'network', $t("网络连接失败，请检查网络"));
   }
   const data = res.status === 204 ? null : await res.json().catch(() => null);
   if (!res.ok) {
     const code = data?.error?.code ?? 'error';
     if (res.status === 401 && code === 'unauthenticated') window.dispatchEvent(new CustomEvent('auth:required'));
-    throw new ApiError(res.status, code, FRIENDLY[code] ?? data?.error?.message ?? `请求失败 (${res.status})`);
+    throw new ApiError(res.status, code, FRIENDLY[code] ?? data?.error?.message ?? $t("请求失败 ({0})", res.status));
   }
   return data;
 }
@@ -108,7 +147,7 @@ export function fractionDigits(currency) {
 }
 export function money(minor, currency, opts = {}) {
   const d = fractionDigits(currency);
-  return new Intl.NumberFormat('zh-CN', { style: 'currency', currency, currencyDisplay: opts.code ? 'code' : 'narrowSymbol', minimumFractionDigits: d, maximumFractionDigits: d })
+  return new Intl.NumberFormat(lang, { style: 'currency', currency, currencyDisplay: opts.code ? 'code' : 'narrowSymbol', minimumFractionDigits: d, maximumFractionDigits: d })
     .format(minor / 10 ** d);
 }
 /** "12.34" → 1234; returns NaN when invalid or has too many decimals. */
@@ -125,7 +164,7 @@ export const CURRENCIES = ['USD', 'EUR', 'GBP', 'HKD', 'SGD', 'AUD'];
 // ---------- dates ----------
 export function fmtDate(iso, withTime = true) {
   const d = new Date(iso);
-  return d.toLocaleString('zh-CN', withTime ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { year: 'numeric', month: 'long', day: 'numeric' });
+  return d.toLocaleString(lang, withTime ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' } : { year: 'numeric', month: 'long', day: 'numeric' });
 }
 export function dayLabel(iso) {
   const d = new Date(iso);
@@ -133,9 +172,9 @@ export function dayLabel(iso) {
   const y = new Date(today);
   y.setDate(today.getDate() - 1);
   const same = (a, b) => a.toDateString() === b.toDateString();
-  if (same(d, today)) return '今天';
-  if (same(d, y)) return '昨天';
-  return d.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
+  if (same(d, today)) return $t("今天");
+  if (same(d, y)) return $t("昨天");
+  return d.toLocaleDateString(lang, { month: 'long', day: 'numeric', weekday: 'short' });
 }
 
 // ---------- toasts ----------
@@ -160,11 +199,11 @@ export function openSheet({ title, body, submitLabel, danger = false, onSubmit, 
     <form method="dialog" novalidate>
       <div class="grabber"></div>
       <div class="sheet-head"><h2>${title}</h2>
-        <button type="button" class="btn ghost icon" data-close aria-label="关闭">${raw(icons.x)}</button></div>
+        <button type="button" class="btn ghost icon" data-close aria-label="${$t("关闭")}">${raw(icons.x)}</button></div>
       <div class="sheet-body">${body}<p class="form-error" data-error></p></div>
       ${onSubmit ? html`<div class="sheet-foot">
-        <button type="button" class="btn" data-close>取消</button>
-        <button type="submit" class="btn ${danger ? 'danger solid' : 'primary'}">${submitLabel ?? '确定'}</button>
+        <button type="button" class="btn" data-close>${$h("取消")}</button>
+        <button type="submit" class="btn ${danger ? 'danger solid' : 'primary'}">${submitLabel ?? $t("确定")}</button>
       </div>` : ''}
     </form>`);
   document.body.append(dlg);
@@ -195,7 +234,7 @@ export function openSheet({ title, body, submitLabel, danger = false, onSubmit, 
   return dlg;
 }
 
-export function confirmSheet({ title, message, confirmLabel = '确定', danger = false }) {
+export function confirmSheet({ title, message, confirmLabel = $t("确定"), danger = false }) {
   return new Promise((resolve) => {
     let ok = false;
     const dlg = openSheet({ title, body: html`<p class="muted">${message}</p>`, submitLabel: confirmLabel, danger, onSubmit: async () => { ok = true; } });
@@ -208,14 +247,14 @@ export function confirmSheet({ title, message, confirmLabel = '确定', danger =
  * Asks for an email code or authenticator code and elevates the session for 5 minutes.
  * Resolves true when verified, false when the user cancels.
  */
-const STEP_UP_LABEL = { totp: '身份验证器', security_password: '二次密码', email: '邮箱验证码' };
+const STEP_UP_LABEL = { totp: $t("身份验证器"), security_password: $t("二次密码"), email: $t("邮箱验证码") };
 
 /**
  * Step-up dialog. Uses the method the server picked (authenticator, then second password, then an email
  * code) and lets the user switch to any other method they have. On the email code it suggests setting up
  * one of the faster methods.
  */
-export async function stepUp(reason = '为保障账户安全，请完成二次验证', preferred) {
+export async function stepUp(reason = $t("为保障账户安全，请完成二次验证"), preferred) {
   const start = await api('POST', '/step-up/start', preferred ? { method: preferred } : {});
   if (start.method === 'password') return passwordStepUp(reason, start.reason);
   const others = (start.methods ?? []).filter((m) => m !== start.method);
@@ -223,38 +262,38 @@ export async function stepUp(reason = '为保障账户安全，请完成二次�
     let ok = false;
     let next = null;
     const kind = start.method;
-    const codeField = html`<label class="field"><span>验证码</span>
+    const codeField = html`<label class="field"><span>${$h("验证码")}</span>
       <input class="input otp" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="••••••" autofocus></label>`;
     const fields = {
-      totp: html`<p class="muted small">请输入身份验证器 App 中显示的 6 位动态码。</p>${codeField}`,
-      security_password: html`<label class="field"><span>二次密码</span><input class="input" type="password" name="securityPassword" autocomplete="off" autofocus></label>`,
-      email: html`<p class="muted small">验证码已发送至 <b>${start.destination}</b>，10 分钟内有效。</p>${codeField}
-        <div class="row between small"><span class="muted">没收到？</span><button type="button" class="btn ghost sm" data-resend>重新发送</button></div>
-        ${devMail() ? html`<button type="button" class="btn ghost sm" data-outbox>${raw(icons.mail)}查看本地邮件（演示）</button>` : ''}
-        ${others.length ? '' : html`<div class="banner info small">${raw(icons.key)}<div class="grow">每次都要等邮件？在 <a href="/#/profile" data-setup>我的 → 安全</a> 开启<b>身份验证器</b>或设置<b>二次密码</b>，以后验证时直接输入，不用再收邮件。</div></div>`}`,
+      totp: html`<p class="muted small">${$h("请输入身份验证器 App 中显示的 6 位动态码。")}</p>${codeField}`,
+      security_password: html`<label class="field"><span>${$h("二次密码")}</span><input class="input" type="password" name="securityPassword" autocomplete="off" autofocus></label>`,
+      email: html`<p class="muted small">${$h("验证码已发送至")} <b>${start.destination}</b>${$h("，10 分钟内有效。")}</p>${codeField}
+        <div class="row between small"><span class="muted">${$h("没收到？")}</span><button type="button" class="btn ghost sm" data-resend>${$h("重新发送")}</button></div>
+        ${devMail() ? html`<button type="button" class="btn ghost sm" data-outbox>${raw(icons.mail)}${$h("查看本地邮件（演示）")}</button>` : ''}
+        ${others.length ? '' : html`<div class="banner info small">${raw(icons.key)}<div class="grow">${$h("每次都要等邮件？在 {0} 开启{1}或设置{2}，以后验证时直接输入，不用再收邮件。", html`<a href="/#/profile" data-setup>${$h("我的 → 安全")}</a>`, html`<b>${$h("身份验证器")}</b>`, html`<b>${$h("二次密码")}</b>`)}</div></div>`}`,
     };
     const dlg = openSheet({
-      title: '安全验证',
-      submitLabel: '验证',
+      title: $t("安全验证"),
+      submitLabel: $t("验证"),
       body: html`<div class="form">
         <div class="banner info small">${raw(icons.lock)}<div class="grow">${reason}</div></div>
         ${fields[kind]}
-        ${others.length ? html`<div class="row wrap small"><span class="muted">换一种方式：</span>${others.map((m) => html`<button type="button" class="btn ghost sm" data-switch="${m}">${STEP_UP_LABEL[m]}</button>`)}</div>` : ''}
+        ${others.length ? html`<div class="row wrap small"><span class="muted">${$h("换一种方式：")}</span>${others.map((m) => html`<button type="button" class="btn ghost sm" data-switch="${m}">${STEP_UP_LABEL[m]}</button>`)}</div>` : ''}
       </div>`,
       async onSubmit(form) {
         if (kind === 'security_password') {
-          if (!form.securityPassword.value) throw new Error('请输入二次密码');
+          if (!form.securityPassword.value) throw new Error($t("请输入二次密码"));
           await api('POST', '/step-up/verify', { securityPassword: form.securityPassword.value });
         } else {
           const code = form.code.value.replace(/\s/g, '');
-          if (!/^[0-9]{6}$/.test(code)) throw new Error('请输入 6 位验证码');
+          if (!/^[0-9]{6}$/.test(code)) throw new Error($t("请输入 6 位验证码"));
           await api('POST', '/step-up/verify', { code, method: kind });
         }
         ok = true;
       },
     });
     const resend = dlg.querySelector('[data-resend]');
-    resend?.addEventListener('click', () => withBusy(resend, async () => { await api('POST', '/step-up/start', { method: 'email' }); toast('验证码已重新发送', 'success'); }));
+    resend?.addEventListener('click', () => withBusy(resend, async () => { await api('POST', '/step-up/start', { method: 'email' }); toast($t("验证码已重新发送"), 'success'); }));
     dlg.querySelector('[data-outbox]')?.addEventListener('click', () => openOutbox());
     dlg.querySelector('[data-setup]')?.addEventListener('click', () => dlg.close());
     dlg.querySelectorAll('[data-switch]').forEach((b) => b.addEventListener('click', () => { next = b.dataset.switch; dlg.close(); }));
@@ -267,15 +306,15 @@ function passwordStepUp(reason, why) {
   return new Promise((resolve) => {
     let ok = false;
     const dlg = openSheet({
-      title: '安全验证',
-      submitLabel: '验证',
+      title: $t("安全验证"),
+      submitLabel: $t("验证"),
       body: html`<div class="form">
         <div class="banner info small">${raw(icons.lock)}<div class="grow">${reason}</div></div>
-        <p class="muted small">${why === 'mail_failed' ? '验证码邮件发送失败，' : '平台暂未配置发信（SMTP），'}请输入登录密码完成验证。建议在"我的 → 账户安全"开启身份验证器，之后用动态码验证。</p>
-        <label class="field"><span>登录密码</span><input class="input" type="password" name="password" autocomplete="current-password" autofocus></label>
+        <p class="muted small">${$h("{0}请输入登录密码完成验证。建议在\"我的 → 账户安全\"开启身份验证器，之后用动态码验证。", why === 'mail_failed' ? $t("验证码邮件发送失败，") : $t("平台暂未配置发信（SMTP），"))}</p>
+        <label class="field"><span>${$h("登录密码")}</span><input class="input" type="password" name="password" autocomplete="current-password" autofocus></label>
       </div>`,
       async onSubmit(form) {
-        if (!form.password.value) throw new Error('请输入密码');
+        if (!form.password.value) throw new Error($t("请输入密码"));
         await api('POST', '/step-up/verify', { password: form.password.value });
         ok = true;
       },
@@ -299,19 +338,19 @@ export async function withStepUp(fn, reason) {
 let devMailEnabled = false;
 export const setDevMail = (on) => { devMailEnabled = on; };
 const devMail = () => devMailEnabled;
-const PURPOSE = { verify_email: '邮箱验证', reset_password: '重置密码', step_up: '安全验证码', password_changed: '密码已修改' };
+const PURPOSE = { verify_email: $t("邮箱验证"), reset_password: $t("重置密码"), step_up: $t("安全验证码"), password_changed: $t("密码已修改") };
 
 export async function openOutbox() {
   const { items } = await api('GET', '/dev/outbox');
   const linkify = (text) => esc(text).replace(/(https?:\/\/[^\s]+)/g, '<a href="$1">$1</a>');
   const dlg = openSheet({
-    title: '本地邮件（演示）',
+    title: $t("本地邮件（演示）"),
     body: html`<div class="stack">
-      <div class="banner warn small">${raw(icons.alert)}<div class="grow">未配置 SMTP，邮件只记录在本地。生产环境会真实发送到邮箱。</div></div>
+      <div class="banner warn small">${raw(icons.alert)}<div class="grow">${$h("未配置 SMTP，邮件只记录在本地。生产环境会真实发送到邮箱。")}</div></div>
       ${items.length ? items.map((m) => html`<div class="mail">
         <div class="row between"><b>${m.subject}</b><span class="pill">${PURPOSE[m.purpose] ?? m.purpose}</span></div>
-        <div class="small muted">${new Date(m.createdAt).toLocaleString('zh-CN')}</div>
-        <pre class="mail-body">${raw(linkify(m.bodyText ?? '（正文未保存）'))}</pre></div>`) : html`<p class="muted">暂无邮件</p>`}
+        <div class="small muted">${new Date(m.createdAt).toLocaleString(lang)}</div>
+        <pre class="mail-body">${raw(linkify(m.bodyText ?? $t("（正文未保存）")))}</pre></div>`) : html`<p class="muted">${$h("暂无邮件")}</p>`}
     </div>`,
   });
   dlg.querySelectorAll('.mail-body a').forEach((a) => a.addEventListener('click', () => dlg.close()));
@@ -368,5 +407,6 @@ export const icons = {
   file: svg('<path d="M14 3H6v18h12V7Z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>'),
   settings: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>'),
   grid: svg('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
+  globe: svg('<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3Z"/>'),
   plane: svg('<path d="M10 14 3 11l1-2 8 1 5-6h2l-2 7 3 1 1 2-4 .5L15 21h-2l-1-5Z"/>'),
 };

@@ -6,6 +6,7 @@ import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual, type Scry
 import QRCode from 'qrcode';
 import { nowIso, type Db } from '../db/database.ts';
 import { AppError } from '../errors.ts';
+import { tr } from '../i18n/index.ts';
 import type { RateLimiter } from '../security/rateLimit.ts';
 import type { SecretBox } from '../security/secretBox.ts';
 import { generateTotpSecret, otpauthUri, verifyTotp } from '../security/totp.ts';
@@ -167,8 +168,8 @@ export class AuthService {
       to: user.email,
       userId: user.id,
       purpose: 'verify_email',
-      subject: `【${this.appName()}】请验证你的邮箱`,
-      text: `你好，\n\n请点击以下链接完成邮箱验证（24 小时内有效）：\n${this.d.publicBaseUrl}/#/verify-email?token=${token}\n\n如果不是你本人注册，请忽略此邮件。`,
+      subject: tr('【{0}】请验证你的邮箱', [this.appName()]),
+      text: tr('你好，\n\n请点击以下链接完成邮箱验证（24 小时内有效）：\n{0}\n\n如果不是你本人注册，请忽略此邮件。', [`${this.d.publicBaseUrl}/#/verify-email?token=${token}`]),
     });
   }
 
@@ -195,8 +196,8 @@ export class AuthService {
       to: norm,
       userId: row.id,
       purpose: 'reset_password',
-      subject: `【${this.appName()}】重置密码`,
-      text: `你好，\n\n我们收到了重置密码的请求。请点击以下链接设置新密码（1 小时内有效）：\n${this.d.publicBaseUrl}/#/reset-password?token=${token}\n\n如果不是你本人操作，请忽略此邮件，你的密码不会被更改。`,
+      subject: tr('【{0}】重置密码', [this.appName()]),
+      text: tr('你好，\n\n我们收到了重置密码的请求。请点击以下链接设置新密码（1 小时内有效）：\n{0}\n\n如果不是你本人操作，请忽略此邮件，你的密码不会被更改。', [`${this.d.publicBaseUrl}/#/reset-password?token=${token}`]),
     });
   }
 
@@ -212,8 +213,8 @@ export class AuthService {
     await this.d.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
     const user = await this.d.users.get(userId);
     await this.d.mailer.send({
-      to: user.email, userId, purpose: 'password_changed', subject: `【${this.appName()}】你的密码已修改`,
-      text: '你的账户密码刚刚被重置，所有设备已退出登录。如果不是你本人操作，请立即联系客服。',
+      to: user.email, userId, purpose: 'password_changed', subject: tr('【{0}】你的密码已修改', [this.appName()]),
+      text: tr('你的账户密码刚刚被重置，所有设备已退出登录。如果不是你本人操作，请立即联系客服。'),
     });
     return { user, token: await this.createSession(userId) };
   }
@@ -261,8 +262,8 @@ export class AuthService {
       to: user.email,
       userId: user.id,
       purpose: 'step_up',
-      subject: `【${this.appName()}】安全验证码 ${code}`,
-      text: `你的安全验证码是：${code}\n\n10 分钟内有效。我们不会以任何方式向你索要验证码，请勿告诉他人。`,
+      subject: tr('【{0}】安全验证码 {1}', [this.appName(), code]),
+      text: tr('你的安全验证码是：{0}\n\n10 分钟内有效。我们不会以任何方式向你索要验证码，请勿告诉他人。', [code]),
     });
     if (status === 'FAILED') {
       this.mailFailedUntil.set(user.id, Date.now() + STEP_UP_CODE_TTL_MS);

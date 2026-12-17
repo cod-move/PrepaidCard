@@ -11,6 +11,7 @@ import { registerAdminRoutes } from './adminRoutes.ts';
 import { registerAppRoutes, type WebAppOptions } from './appRoutes.ts';
 import { registerVersionedAssets } from './assets.ts';
 import { trustedProxies } from './clientIp.ts';
+import { parseLang, translateMessage, withLang } from '../i18n/index.ts';
 import { registerApiRoutes, registerRemoteAuthRoutes, registerWebhookRoutes } from './routes.ts';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../../public/', import.meta.url));
@@ -53,13 +54,17 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
   });
   const services = await opts.services(app.log);
 
+  // The request's language (Accept-Language; the user app sends the chosen one) for emails and messages.
+  app.addHook('onRequest', (req, _reply, done) => withLang(parseLang(req.headers['accept-language']), done));
+
   app.setErrorHandler((err, req, reply) => {
+    const t = (message: string) => translateMessage(message, parseLang(req.headers['accept-language']));
     if (err instanceof ZodError) {
       const first = err.issues[0];
-      const message = first ? `${first.path.join('.') || 'request'}: ${first.message}` : 'Invalid request';
+      const message = first ? `${first.path.join('.') || 'request'}: ${t(first.message)}` : 'Invalid request';
       return reply.status(400).send({ error: { code: 'validation_error', message, issues: err.issues } });
     }
-    if (err instanceof AppError) return reply.status(err.status).send({ error: { code: err.code, message: err.message } });
+    if (err instanceof AppError) return reply.status(err.status).send({ error: { code: err.code, message: t(err.message) } });
     if (err instanceof WebhookVerificationError) return reply.status(401).send({ error: { code: 'invalid_signature', message: err.message } });
     if (err instanceof ProviderError) {
       req.log.warn({ err, provider: err.provider, upstreamStatus: err.httpStatus, upstreamCode: err.code, upstreamTraceId: err.traceId }, 'upstream error');
@@ -70,7 +75,7 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
     }
     if (err instanceof RangeError) return reply.status(400).send({ error: { code: 'invalid_argument', message: err.message } });
     const status = (err as { statusCode?: number }).statusCode;
-    if (status && status < 500) return reply.status(status).send({ error: { code: 'bad_request', message: (err as Error).message } });
+    if (status && status < 500) return reply.status(status).send({ error: { code: 'bad_request', message: t((err as Error).message) } });
     req.log.error({ err }, 'unhandled error');
     return reply.status(500).send({ error: { code: 'internal_error', message: 'Internal server error' } });
   });

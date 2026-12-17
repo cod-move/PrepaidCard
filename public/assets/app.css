@@ -83,6 +83,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 20px 14px; background: var(--surface); border-right: 1px solid var(--border);
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 18px; font-weight: 700; font-size: 17px; }
+a.brand { color: inherit; }
 .brand-logo {
   width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: #fff;
   background: linear-gradient(135deg, #6366f1, #4338ca);
@@ -250,7 +251,7 @@ a.vcard:hover { transform: translateY(-3px); box-shadow: 0 20px 40px rgba(15, 23
 .vcard.v5 { background: linear-gradient(135deg, #ec4899, #831843); }
 .vcard .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .vcard .name { font-weight: 650; font-size: 15px; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vcard .tag { font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 99px; background: rgba(255,255,255,.18); backdrop-filter: blur(4px); }
+.vcard .tag { font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 99px; background: rgba(255,255,255,.18); backdrop-filter: blur(4px); white-space: nowrap; flex: none; }
 .vcard .chip { flex: none; width: 38px; height: 28px; border-radius: 6px; background: linear-gradient(135deg, #fde68a, #d4a62a); opacity: .9; }
 .vcard .pan { font-family: var(--mono); font-size: 6.4cqi; letter-spacing: .08em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .vcard .bottom { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; font-size: 12px; }
@@ -351,6 +352,14 @@ a.vcard:hover { transform: translateY(-3px); box-shadow: 0 20px 40px rgba(15, 23
 .hero-points div { display: flex; gap: 10px; align-items: center; }
 .hero-points svg { width: 18px; height: 18px; flex: none; }
 .auth-form { display: grid; place-items: center; padding: 32px 24px; }
+.auth-form { position: relative; }
+.auth-form > .lang-pick { position: absolute; top: 16px; right: 16px; }
+
+/* language switcher */
+.lang-pick { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.lang-pick:hover, .lang-pick:focus-within { color: var(--text); border-color: var(--faint); }
+.lang-pick svg { width: 16px; height: 16px; flex: none; }
+.lang-pick select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
 .auth-box { width: 100%; max-width: 380px; }
 .auth-box h2 { font-size: 24px; margin-bottom: 6px; }
 .auth-box .switch { margin-top: 18px; text-align: center; font-size: 14px; color: var(--muted); }
@@ -528,6 +537,7 @@ dialog.sheet > form { display: flex; flex-direction: column; flex: 1 1 auto; min
 .lp-wrap { max-width: var(--lp-max); margin: 0 auto; padding: 0 24px; }
 .lp-nav { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--surface) 82%, transparent); backdrop-filter: saturate(1.6) blur(12px); border-bottom: 1px solid var(--border); }
 .lp-nav .lp-wrap { height: 64px; gap: 16px; }
+.lp-actions { gap: 8px; flex-wrap: nowrap; }
 .lp-nav .brand { padding: 0; }
 .lp-links { display: flex; gap: 4px; }
 .lp-links button { background: none; border: 0; padding: 8px 12px; border-radius: 8px; color: var(--muted); font-weight: 550; cursor: pointer; }
@@ -652,6 +662,8 @@ dialog.sheet > form { display: flex; flex-direction: column; flex: 1 1 auto; min
   .lp-links { display: none; }
   .lp-nav .lp-wrap { gap: 8px; padding: 0 16px; }
   .lp-nav .btn { padding-left: 12px; padding-right: 12px; }
+  .lp-nav .lang-pick { padding: 0 9px; }
+  .lp-nav .lang-pick span { display: none; }
   .lp-hero { padding: 40px 0 56px; }
   .lp-lead { font-size: 16px; }
   .lp-stack { height: 300px; }

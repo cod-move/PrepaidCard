@@ -13,6 +13,7 @@ import type { Card } from '../services/cards.ts';
 import { productAllows, type CardProduct } from '../services/fees.ts';
 import type { User } from '../services/users.ts';
 import { KYC_DOC_KINDS } from '../services/kyc.ts';
+import { tr } from '../i18n/index.ts';
 import { hasStates, PICKER_COUNTRIES, PICKER_STATES, stateCode, STATES } from '../domain/regions.ts';
 import { cardholderIdentity, country, currency, date, minor } from './routes.ts';
 
@@ -372,7 +373,10 @@ export function registerAppRoutes(app: FastifyInstance, s: Services, opts: WebAp
   app.post('/cards/:id/sync', async (req) => s.transactions.syncCard((await ownCard(req, idParam.parse(req.params).id)).id));
 
   // ---------- wallet top-up (payment gateway) ----------
-  app.get('/deposits/options', async () => s.deposits.options());
+  app.get('/deposits/options', async () => {
+    const o = s.deposits.options();
+    return { ...o, label: o.label && tr(o.label), methods: o.methods.map((m) => ({ ...m, label: tr(m.label) })) };
+  });
   app.get('/deposits', async (req) => ({ items: await s.deposits.listByUser(me(req).id) }));
   app.post('/deposits', async (req, reply) => {
     const user = verified(req);

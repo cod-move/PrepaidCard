@@ -243,7 +243,7 @@ function kycBanner(ch) {
   // No cardholder yet is fine: one is created on the first card.
   if (!ch) return '';
   if (ch.status === 'PENDING' || ch.status === 'INCOMPLETE') {
-    return html`<div class="banner warn">${raw(icons.clock)}<div class="grow"><b>${$h("发卡机构审核中")}</b><div class="small">${$h("通常几分钟内完成，通过后即可开卡")}</div></div>
+    return html`<div class="banner warn">${raw(icons.clock)}<div class="grow"><b>${$h("发卡机构审核中")}</b><div class="small">${$h("通常 1–3 个工作日内完成，通过后即可开卡")}</div></div>
       <button class="btn sm" data-kyc-refresh>${raw(icons.refresh)}${$h("刷新状态")}</button></div>`;
   }
   if (ch.status === 'DISABLED') {
@@ -261,14 +261,14 @@ function issuerBanner(k) {
     const more = v.questions?.length ? html`<div class="small">${$h("发卡机构还要求补充：{0}，请联系客服处理。", v.questions.join('、'))}</div>` : '';
     if (!v.liveness) return html`<div class="banner warn">${raw(icons.alert)}<div class="grow"><b>${$h("发卡机构需要补充资料")}</b>${more}</div>${refresh}</div>`;
     return html`<div class="banner warn">${raw(icons.shield)}<div class="grow"><b>${$h("请完成活体检测")}</b>
-      <div class="small">${$h("发卡机构需要确认是你本人。请用{0}打开链接，并准备好实名时使用的证件{1}。完成后通常几分钟内通过。", html`<b>${$h("带摄像头的手机")}</b>`, v.liveness.expiresAt ? $t("，{0} 前有效", fmtDate(v.liveness.expiresAt)) : '')}</div>${more}</div>
+      <div class="small">${$h("发卡机构需要确认是你本人。请用{0}打开链接，并准备好实名时使用的证件{1}。完成后通常 1–3 个工作日内审核完成。", html`<b>${$h("带摄像头的手机")}</b>`, v.liveness.expiresAt ? $t("，{0} 前有效", fmtDate(v.liveness.expiresAt)) : '')}</div>${more}</div>
       <div class="row wrap"><a class="btn sm primary" href="${v.liveness.url}" target="_blank" rel="noopener noreferrer">${$h("开始检测")}</a>
       <button class="btn sm" data-liveness-copy="${v.liveness.url}">${raw(icons.copy)}${$h("复制链接")}</button>${refresh}</div></div>`;
   }
   if (v.status === 'FAILED' || v.status === 'DISABLED') {
     return html`<div class="banner danger">${raw(icons.alert)}<div class="grow"><b>${$h("实名核验异常")}</b><div class="small">${$h("实名信息未能通过发卡机构核验，请联系客服处理")}</div></div></div>`;
   }
-  return html`<div class="banner warn">${raw(icons.clock)}<div class="grow"><b>${$h("发卡机构正在核验你的实名信息")}</b><div class="small">${$h("平台审核已通过，发卡机构核验通常几分钟内完成，通过后即可开实名卡")}</div></div>${refresh}</div>`;
+  return html`<div class="banner warn">${raw(icons.clock)}<div class="grow"><b>${$h("发卡机构正在核验你的实名信息")}</b><div class="small">${$h("平台审核已通过，发卡机构核验通常需要 1–3 个工作日，通过后即可开实名卡")}</div></div>${refresh}</div>`;
 }
 
 function bindKyc(root) {

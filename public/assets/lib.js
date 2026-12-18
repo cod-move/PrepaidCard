@@ -88,7 +88,7 @@ export class ApiError extends Error {
 const FRIENDLY = {
   email_taken: $t("该邮箱已注册"),
   insufficient_funds: $t("钱包余额不足"),
-  cardholder_not_ready: $t("发卡机构正在审核持卡人信息，通过后即可开卡（通常几分钟），请稍后再试"),
+  cardholder_not_ready: $t("发卡机构正在审核持卡人信息，通常需要 1–3 个工作日，通过后即可开卡"),
   cardholder_exists: $t("已提交过身份认证"),
   card_terminal: $t("卡片已注销"),
   card_not_issued: $t("卡片尚未开通"),

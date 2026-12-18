@@ -273,7 +273,7 @@ async function userDetailPage(root, [id], stale) {
       d.feeRules.map((r) => html`<tr><td>${KIND[r.kind]}</td><td>${isIssueKind(r.kind) ? productName(r.productId) : ''}${r.currency ? html` <span class="code-chip">${r.currency}</span>` : ''}</td>
         <td class="num">${r.fixedAmount && r.currency ? money(r.fixedAmount, r.currency) : '—'}</td><td class="num">${r.rateBps ? bps(r.rateBps) : '—'}</td>
         <td class="num"><button class="btn ghost sm danger" data-del-rule="${r.id}">删除</button></td></tr>`), '使用平台默认费率')}</div>
-    <div class="section-title"><h2>卡片</h2></div>
+    <div class="section-title"><h2>卡片</h2><button class="btn sm" data-card-import title="把在渠道后台手动开的卡放进这个用户的账号">${raw(icons.plus)}导入渠道卡片</button></div>
     <div class="panel">${table(['卡片', '状态', '模式', ['额度', 'num'], ['开卡费', 'num'], '开卡时间', ''],
       d.cards.map((c) => html`<tr><td><b>${c.nickname || '—'}</b> <span class="muted mono small">${c.maskedPan ?? ''}</span></td><td>${pill(CARD_STATUS[c.status] ?? [c.status, ''])}</td>
         <td>${c.fundingMode === 'WALLET' ? '钱包扣款' : '预存额度'}</td><td class="num">${limitsCell(c)}</td>
@@ -315,6 +315,41 @@ async function userDetailPage(root, [id], stale) {
   });
   const en = $('[data-enable]', root);
   en?.addEventListener('click', () => withBusy(en, async () => { await adminApi('POST', `/users/${id}/enable`); done('账户已启用'); }));
+  // Import a card opened at the issuer directly: look it up (preview), then confirm the wallet deduction.
+  $('[data-card-import]', root).addEventListener('click', async () => {
+    const channels = (await adminApi('GET', '/channels')).items;
+    openSheet({
+      title: '导入渠道卡片',
+      submitLabel: '查询卡片',
+      body: html`<div class="form">
+        <p class="muted small">把在渠道后台（如 Airwallex）手动开的卡放进这个用户的账号，按预存卡管理：卡上剩余额度从用户钱包扣除，之后可在平台查看、冻结、充值、注销（剩余额度退回钱包），交易也会同步进来。导入前的交易不同步、不收费。</p>
+        <label class="field"><span>渠道</span><select class="input" name="channel">${channels.map((c) => html`<option value="${c.name}">${c.displayName} (${c.name})</option>`)}</select></label>
+        <label class="field"><span>渠道卡片 ID</span><input class="input mono" name="providerCardId" required placeholder="Airwallex 的 card_id"></label>
+        <label class="field"><span>卡片名称（可选）</span><input class="input" name="nickname" maxlength="60" placeholder="不填则用渠道里的名称"></label></div>`,
+      async onSubmit(form) {
+        const input = { channel: form.channel.value, providerCardId: form.providerCardId.value.trim(), nickname: form.nickname.value.trim() || undefined };
+        if (!input.providerCardId) throw new Error('请填写渠道卡片 ID');
+        const { preview: p } = await adminApi('POST', `/users/${id}/cards/import`, { ...input, preview: true });
+        const short = p.walletAvailable < p.remaining;
+        openSheet({
+          title: '确认导入',
+          submitLabel: `导入并扣除 ${money(p.remaining, p.currency)}`,
+          body: html`<div class="form"><dl class="kv">
+            <div><dt>卡片</dt><dd>${p.nickname || '—'} <span class="mono small">${p.maskedPan ?? ''}</span> ${pill(CARD_STATUS[p.status] ?? [p.status, ''])}</dd></div>
+            <div><dt>总额度</dt><dd>${money(p.limit, p.currency)}${p.perTransactionLimit ? html` <small class="muted">单笔 ${money(p.perTransactionLimit, p.currency)}</small>` : ''}${p.singleUse ? ' · 一次性卡' : ''}</dd></div>
+            <div><dt>导入前已用</dt><dd>${money(p.spentBefore, p.currency)} <small class="muted">视为平台外已结清，不从钱包扣</small></dd></div>
+            <div><dt>从钱包扣除</dt><dd><b>${money(p.remaining, p.currency)}</b> <small class="muted">钱包可用 ${money(p.walletAvailable, p.currency)}</small></dd></div>
+            <div><dt>持卡人</dt><dd>${p.newCardholder ? '平台上还没有，导入后归这个用户' : '该用户已有的持卡人'}</dd></div></dl>
+            ${short ? html`<div class="banner danger small">${raw(icons.alert)}<div class="grow">用户钱包 ${p.currency} 可用余额不足，请先给用户充值或调整余额。</div></div>` : ''}</div>`,
+          async onSubmit() {
+            const r = await guarded(() => adminApi('POST', `/users/${id}/cards/import`, input), '导入卡片会从用户钱包扣款，需要二次验证');
+            if (!r) throw new Error('需要完成二次验证');
+            done(`已导入，从钱包扣除 ${money(r.preview.remaining, r.preview.currency)}`);
+          },
+        });
+      },
+    });
+  });
   $('[data-add-rule]', root).addEventListener('click', () => openRuleSheet(products.items, { userId: id }));
   $('[data-referral]', root).addEventListener('click', () => openSheet({
     title: '推广分佣',

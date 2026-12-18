@@ -86,6 +86,10 @@ export interface ProviderCard {
   rawStatus: string;
   maskedPan?: string;
   brand?: string;
+  /** On reads (getCard), for adopting a card opened at the issuer directly: its cardholder, controls, nickname. */
+  providerCardholderId?: string;
+  controls?: CardControls;
+  nickname?: string;
 }
 
 export interface SensitiveCardDetails {

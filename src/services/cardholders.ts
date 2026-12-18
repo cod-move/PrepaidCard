@@ -301,6 +301,42 @@ export class CardholderService {
       .run(nowIso(), userId);
   }
 
+  /**
+   * For importing a card opened at the issuer directly: which of the user's cardholders it belongs to.
+   * Its upstream cardholder must be the user's (or nobody's yet, if the user has none on that channel, in
+   * which case it becomes theirs). preview: only check, write nothing. Returns whether it is new here.
+   */
+  async adopt(userId: string, provider: string, providerCardholderId: string, opts: { preview?: boolean } = {}): Promise<{ cardholder: Cardholder | null; adopted: boolean }> {
+    const known = await this.db
+      .prepare('SELECT * FROM cardholders WHERE provider = ? AND provider_cardholder_id = ?')
+      .get(provider, providerCardholderId) as Row | undefined;
+    if (known) {
+      if (known.user_id !== userId) throw conflict('cardholder_other_user', '这张卡的持卡人属于平台上的另一个用户，不能导入到这个账号');
+      if (known.status === 'DELETED') throw conflict('cardholder_deleted', '这张卡的持卡人在平台上已删除');
+      return { cardholder: toCardholder(known), adopted: false };
+    }
+    const mine = await this.active(userId, provider);
+    if (mine) {
+      throw conflict(
+        'cardholder_mismatch',
+        `这张卡的持卡人（${providerCardholderId}）和该用户在渠道 ${provider} 上的持卡人（${mine.providerCardholderId}）不是同一个，不能导入`,
+      );
+    }
+    const upstream = await this.providers.get(provider).getCardholder(providerCardholderId);
+    if (opts.preview) return { cardholder: null, adopted: true };
+    const user = await this.users.get(userId);
+    const now = nowIso();
+    const id = randomUUID();
+    await this.db
+      .prepare(
+        `INSERT INTO cardholders (id, user_id, provider, provider_cardholder_id, type, email, status, raw_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, userId, provider, providerCardholderId, upstream.type ?? 'DELEGATE', user.email, upstream.status, upstream.rawStatus, now, now);
+    this.issuerCache.delete(userId);
+    return { cardholder: await this.get(id), adopted: true };
+  }
+
   async get(id: string): Promise<Cardholder> {
     const row = await this.db.prepare('SELECT * FROM cardholders WHERE id = ?').get(id) as Row | undefined;
     if (!row) throw notFound('Cardholder');

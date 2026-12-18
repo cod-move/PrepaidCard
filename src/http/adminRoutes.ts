@@ -235,6 +235,27 @@ export function registerAdminRoutes(app: FastifyInstance, s: Services): void {
     return { sync };
   });
 
+  // Import a card opened at the issuer directly (e.g. by hand in Airwallex) into the user's account as a
+  // PREFUNDED card. preview: only check it and show the amounts; the import moves wallet money (elevated).
+  app.post('/users/:id/cards/import', async (req) => {
+    const { id } = idParam.parse(req.params);
+    await s.users.get(id);
+    const body = z.object({
+      channel: z.string().trim().min(1).max(100),
+      providerCardId: z.string().trim().min(1).max(200),
+      nickname: z.string().trim().max(60).optional(),
+      preview: z.boolean().optional(),
+    }).parse(req.body);
+    if (body.preview) return { preview: await s.cards.previewImport(id, body.channel, body.providerCardId) };
+    elevated(req);
+    const r = await s.cards.importCard(id, body.channel, body.providerCardId, { nickname: body.nickname });
+    await audit(req, 'card.import', { type: 'card', id: r.card.id }, {
+      userId: id, channel: body.channel, providerCardId: r.preview.providerCardId, currency: r.preview.currency,
+      limit: r.preview.limit, fromWallet: r.preview.remaining, spentBefore: r.preview.spentBefore, newCardholder: r.preview.newCardholder,
+    });
+    return r;
+  });
+
   // ---------- cards ----------
   app.get('/cards', async (req) => {
     const q = page.parse(req.query);

@@ -300,7 +300,10 @@ export class MockAdapter implements CardIssuingProvider {
   }
 
   private view(c: MockCard): ProviderCard {
-    return { providerId: c.providerId, status: c.status, rawStatus: c.rawStatus, maskedPan: c.maskedPan, brand: c.brand };
+    return {
+      providerId: c.providerId, status: c.status, rawStatus: c.rawStatus, maskedPan: c.maskedPan, brand: c.brand,
+      providerCardholderId: c.input.providerCardholderId, controls: c.input.controls, ...(c.input.nickname ? { nickname: c.input.nickname } : {}),
+    };
   }
 
   private mustCardholder(id: string): ProviderCardholder {

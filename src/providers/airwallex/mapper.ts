@@ -49,6 +49,17 @@ export interface AwxCard {
   card_status: string;
   card_number?: string;
   brand?: string;
+  cardholder_id?: string;
+  nick_name?: string;
+  authorization_controls?: {
+    allowed_transaction_count?: string;
+    transaction_limits?: { currency?: string; limits?: Array<{ interval: LimitInterval; amount: number }> };
+    allowed_merchant_categories?: string[];
+    allowed_merchant_countries?: string[];
+    allowed_currencies?: string[];
+    active_from?: string;
+    active_to?: string;
+  };
 }
 
 export interface AwxSensitiveDetails {
@@ -205,7 +216,29 @@ export function fromCardholder(c: AwxCardholder): ProviderCardholder {
 }
 
 export function fromCard(c: AwxCard): ProviderCard {
-  return { providerId: c.card_id, status: mapCardStatus(c.card_status), rawStatus: c.card_status, maskedPan: c.card_number, brand: c.brand };
+  const controls = fromAuthorizationControls(c.authorization_controls);
+  return {
+    providerId: c.card_id, status: mapCardStatus(c.card_status), rawStatus: c.card_status, maskedPan: c.card_number, brand: c.brand,
+    ...(c.cardholder_id ? { providerCardholderId: c.cardholder_id } : {}),
+    ...(controls ? { controls } : {}),
+    ...(c.nick_name ? { nickname: c.nick_name } : {}),
+  };
+}
+
+/** authorization_controls → CardControls (amounts to minor units); undefined without a limits currency. */
+export function fromAuthorizationControls(a: AwxCard['authorization_controls']): CardControls | undefined {
+  const currency = a?.transaction_limits?.currency;
+  if (!a || !currency) return undefined;
+  return {
+    currency,
+    limits: (a.transaction_limits?.limits ?? []).map((l) => ({ interval: l.interval, amount: toMinor(l.amount, currency) })),
+    ...(a.allowed_transaction_count === 'SINGLE' ? { singleUse: true } : {}),
+    ...(a.allowed_merchant_categories?.length ? { allowedMerchantCategories: a.allowed_merchant_categories } : {}),
+    ...(a.allowed_merchant_countries?.length ? { allowedMerchantCountries: a.allowed_merchant_countries } : {}),
+    ...(a.allowed_currencies?.length ? { allowedCurrencies: a.allowed_currencies } : {}),
+    ...(a.active_from ? { activeFrom: a.active_from } : {}),
+    ...(a.active_to ? { activeTo: a.active_to } : {}),
+  };
 }
 
 export function fromSensitiveDetails(d: AwxSensitiveDetails): SensitiveCardDetails {

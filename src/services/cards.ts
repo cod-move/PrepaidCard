@@ -17,6 +17,28 @@ import type { ReferralService } from './referrals.ts';
 import { productAllows, type AmountRange, type CardKind, type CardProduct, type FeeService } from './fees.ts';
 import type { WalletService } from './wallet.ts';
 
+/** What importing an issuer-side card would do (amounts in minor units of currency). */
+export interface CardImportPreview {
+  channel: string;
+  providerCardId: string;
+  status: CardStatus;
+  maskedPan: string | null;
+  brand: string | null;
+  nickname: string | null;
+  currency: string;
+  /** ALL_TIME limit: becomes the card's funds (allocated amount). */
+  limit: number;
+  /** Unspent part of the limit: taken from the user's wallet. */
+  remaining: number;
+  /** Spent before the import: paid outside the platform. */
+  spentBefore: number;
+  perTransactionLimit: number | null;
+  singleUse: boolean;
+  /** The card's cardholder is not on the platform yet and becomes the user's. */
+  newCardholder: boolean;
+  walletAvailable: number;
+}
+
 export interface Card {
   id: string;
   userId: string;
@@ -398,6 +420,89 @@ export class CardService {
       });
     }
     await this.settle(await this.get(card.id));
+  }
+
+  // ---------------- import ----------------
+
+  /**
+   * Admin: what importing a card opened at the issuer directly (e.g. by hand in Airwallex) would do, or
+   * why it can't be imported. Writes nothing. See importCard.
+   */
+  async previewImport(userId: string, channel: string, providerCardId: string): Promise<CardImportPreview> {
+    if (!this.providers.has(channel)) throw badRequest('unknown_channel', `没有这个发卡渠道：${channel}`);
+    const id = providerCardId.trim();
+    if (!id) throw badRequest('invalid_card_id', '请填写渠道卡片 ID');
+    const taken = await this.findByProviderId(channel, id);
+    if (taken) throw conflict('card_already_imported', taken.userId === userId ? '这张卡已经在该用户的账号里了' : '这张卡已经属于平台上的另一个用户');
+    const provider = this.providers.get(channel);
+    const upstream = await provider.getCard(id);
+    if (TERMINAL_CARD_STATUSES.has(upstream.status)) throw conflict('card_closed', `这张卡在渠道的状态是 ${upstream.rawStatus}，已不能使用，不能导入`);
+    if (!upstream.providerCardholderId) throw conflict('card_cardholder_unknown', '读不到这张卡的持卡人，不能导入');
+    const limit = upstream.controls?.limits.find((l) => l.interval === 'ALL_TIME')?.amount;
+    if (!upstream.controls || limit === undefined) {
+      throw conflict('card_no_total_limit', '这张卡在渠道没有设置总额度（ALL_TIME），平台无法按预存卡管理。请先在渠道给它设置总额度再导入');
+    }
+    const currency = upstream.controls.currency.toUpperCase();
+    const limits = await provider.getRemainingLimits(id);
+    const allTime = limits.limits.find((l) => l.interval === 'ALL_TIME');
+    if (!allTime || limits.currency.toUpperCase() !== currency) throw conflict('limits_unknown', '读不到这张卡的剩余额度，暂时不能导入');
+    const remaining = Math.max(0, Math.min(allTime.remaining, limit));
+    const { adopted } = await this.cardholders.adopt(userId, channel, upstream.providerCardholderId, { preview: true });
+    return {
+      channel,
+      providerCardId: id,
+      status: upstream.status,
+      maskedPan: upstream.maskedPan ?? null,
+      brand: upstream.brand ?? null,
+      nickname: upstream.nickname ?? null,
+      currency,
+      limit,
+      remaining,
+      spentBefore: limit - remaining,
+      perTransactionLimit: upstream.controls.limits.find((l) => l.interval === 'PER_TRANSACTION')?.amount ?? null,
+      singleUse: Boolean(upstream.controls.singleUse),
+      newCardholder: adopted,
+      walletAvailable: (await this.wallet.balance(userId, currency)).available,
+    };
+  }
+
+  /**
+   * Admin: put a card opened at the issuer directly into a user's account as a PREFUNDED card. Its ALL_TIME
+   * limit becomes the card's funds; what is left on it (remaining limit) is reserved from the user's wallet,
+   * and what was spent before the import counts as paid outside the platform. From then on it works like a
+   * card issued here: top-ups, limits, freeze, cancel (unspent funds back to the wallet), transactions.
+   * Transactions from before the import are not fetched, so no platform fee is charged on them.
+   */
+  async importCard(userId: string, channel: string, providerCardId: string, opts: { nickname?: string } = {}): Promise<{ card: Card; preview: CardImportPreview }> {
+    const preview = await this.previewImport(userId, channel, providerCardId);
+    if (preview.walletAvailable < preview.remaining) {
+      throw new AppError(402, 'insufficient_funds', `用户钱包 ${preview.currency} 可用余额不足：需要 ${fmt(preview.remaining, preview.currency)}，可用 ${fmt(preview.walletAvailable, preview.currency)}`);
+    }
+    const upstream = await this.providers.get(channel).getCard(preview.providerCardId);
+    const { cardholder } = await this.cardholders.adopt(userId, channel, upstream.providerCardholderId!);
+    const controls: CardControls = { ...upstream.controls!, currency: preview.currency };
+    const id = randomUUID();
+    const now = nowIso();
+    await transaction(this.db, async () => {
+      if (await this.findByProviderId(channel, preview.providerCardId)) throw conflict('card_already_imported', '这张卡已经在平台上了');
+      await this.db
+        .prepare(
+          `INSERT INTO cards (id, user_id, cardholder_id, provider, provider_card_id, idempotency_key, status, raw_status, form_factor, funding_mode,
+                              currency, allocated_amount, controls_json, masked_pan, brand, nickname, product_id, issue_fee, single_use, coupon_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'VIRTUAL', 'PREFUNDED', ?, ?, ?, ?, ?, ?, NULL, 0, ?, NULL, ?, ?)`,
+        )
+        .run(
+          id, userId, cardholder!.id, channel, preview.providerCardId, `import:${channel}:${preview.providerCardId}`, upstream.status, upstream.rawStatus,
+          preview.currency, preview.limit, JSON.stringify(controls), upstream.maskedPan ?? null, upstream.brand ?? null,
+          opts.nickname?.trim() || upstream.nickname || null, controls.singleUse ? 1 : 0, now, now,
+        );
+      // Reserved = the whole limit, like any PREFUNDED card; only the unspent part comes out of the wallet.
+      await this.wallet.apply({
+        userId, currency: preview.currency, type: 'CARD_RESERVE', availableDelta: -preview.remaining, reservedDelta: preview.limit,
+        cardId: id, reference: `import:${id}`, note: `导入渠道卡片（导入前已用 ${fmt(preview.spentBefore, preview.currency)}）`,
+      });
+    });
+    return { card: await this.get(id), preview };
   }
 
   // ---------------- lifecycle ----------------

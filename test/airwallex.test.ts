@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AirwallexAdapter } from '../src/providers/airwallex/adapter.ts';
 import { filesHostOf } from '../src/providers/airwallex/client.ts';
-import { toCreateCardBody, toCreateCardholderBody, toUpdateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
+import { fromCard, toCreateCardBody, toCreateCardholderBody, toUpdateCardholderBody, fromRemainingLimits } from '../src/providers/airwallex/mapper.ts';
 import { stateCode } from '../src/domain/regions.ts';
 import { signAirwallexWebhook } from '../src/providers/airwallex/webhook.ts';
 import { ProviderError, WebhookVerificationError } from '../src/providers/types.ts';
@@ -75,6 +75,27 @@ describe('Airwallex ID document upload', () => {
     });
     assert.equal(body.individual?.identification?.document_front_file_id, 'file_f');
     assert.equal(body.individual?.identification?.document_back_file_id, 'file_b');
+  });
+});
+
+describe('Airwallex card reads', () => {
+  it('carry the cardholder, nickname and limits (in minor units) for importing a card', () => {
+    const card = fromCard({
+      card_id: 'c1', card_status: 'ACTIVE', card_number: '411111******1111', brand: 'VISA', cardholder_id: 'ch1', nick_name: 'Ads',
+      authorization_controls: {
+        allowed_transaction_count: 'MULTIPLE',
+        transaction_limits: { currency: 'USD', limits: [{ interval: 'ALL_TIME', amount: 50 }, { interval: 'PER_TRANSACTION', amount: 12.5 }] },
+        allowed_merchant_countries: ['US'],
+      },
+    });
+    assert.equal(card.providerCardholderId, 'ch1');
+    assert.equal(card.nickname, 'Ads');
+    assert.deepEqual(card.controls, {
+      currency: 'USD',
+      limits: [{ interval: 'ALL_TIME', amount: 5_000 }, { interval: 'PER_TRANSACTION', amount: 1_250 }],
+      allowedMerchantCountries: ['US'],
+    });
+    assert.equal(fromCard({ card_id: 'c2', card_status: 'ACTIVE' }).controls, undefined);
   });
 });
 

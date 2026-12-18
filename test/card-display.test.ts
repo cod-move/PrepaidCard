@@ -679,3 +679,96 @@ describe('Airwallex secure iframe', () => {
     assert.equal((await api.getSensitiveDetails('c')).pan, '4111111111111111');
   });
 });
+
+describe('admin import of a card opened at the issuer directly', () => {
+  /** A cardholder and card created straight at the issuer, as if by hand in its dashboard. */
+  async function issuerCard(opts: { limit?: number | null; spent?: number; cardholder?: string } = {}) {
+    const holder = opts.cardholder ?? (await mock.createCardholder({ type: 'DELEGATE', email: 'manual@example.com' })).providerId;
+    const limits = opts.limit === null ? [] : [{ interval: 'ALL_TIME' as const, amount: opts.limit ?? 5_000 }];
+    const card = await mock.createCard({
+      idempotencyKey: randomUUID(), providerCardholderId: holder, formFactor: 'VIRTUAL', personalized: false, createdBy: 'Manual',
+      controls: { currency: 'USD', limits }, nickname: 'Manual card',
+    });
+    if (opts.spent) mock.spent.set(card.providerId, opts.spent);
+    return { holder, cardId: card.providerId };
+  }
+  async function admin() {
+    const a = await signedUp();
+    const id = (await services.db.prepare('SELECT id FROM users WHERE email = ?').get(a.email) as { id: string }).id;
+    await services.users.setRole(id, 'admin');
+    await stepUp(a.c, a.email);
+    return a.c;
+  }
+  const userIdOf = async (c: Client) => (await c('GET', '/me')).json().user.id as string;
+  const usd = async (userId: string) => services.wallet.balance(userId, 'USD');
+
+  it('previews, imports as a prefunded card taking only the unspent part, and settles like any card', async () => {
+    const a = await admin();
+    const { c } = await signedUp();
+    const userId = await userIdOf(c);
+    await c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    const { cardId } = await issuerCard({ limit: 5_000, spent: 1_000 });
+    const url = `/admin/api/users/${userId}/cards/import`;
+
+    const { preview } = (await a('POST', url, { channel: 'mock', providerCardId: cardId, preview: true })).json();
+    assert.equal(preview.limit, 5_000);
+    assert.equal(preview.remaining, 4_000);
+    assert.equal(preview.spentBefore, 1_000);
+    assert.equal(preview.newCardholder, true);
+    assert.equal((await usd(userId)).available, 10_000, 'preview moves nothing');
+
+    const r = (await a('POST', url, { channel: 'mock', providerCardId: cardId, nickname: 'Ads' })).json();
+    assert.equal(r.card.fundingMode, 'PREFUNDED');
+    assert.equal(r.card.allocatedAmount, 5_000);
+    assert.equal(r.card.nickname, 'Ads');
+    assert.deepEqual(await usd(userId).then((b) => [b.available, b.reserved]), [6_000, 5_000]);
+    const mine = (await c('GET', '/cards')).json().items;
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].id, r.card.id);
+    assert.equal((await services.cardholders.listByUser(userId))[0]!.providerCardholderId, mock.cards.get(cardId)!.input.providerCardholderId);
+
+    // Once only.
+    assert.equal((await a('POST', url, { channel: 'mock', providerCardId: cardId })).json().error.code, 'card_already_imported');
+
+    // Top-up raises the upstream limit on top of what was spent before; then 500 is spent and the card closed.
+    assert.equal((await c('POST', `/cards/${r.card.id}/top-up`, { amount: 1_000 })).statusCode, 200);
+    assert.equal(mock.cards.get(cardId)!.input.controls.limits.find((l) => l.interval === 'ALL_TIME')!.amount, 6_000);
+    mock.spent.set(cardId, 1_500);
+    await stepUp(c, (await c('GET', '/me')).json().user.email);
+    assert.equal((await c('POST', `/cards/${r.card.id}/close`)).statusCode, 200);
+    // Paid in: 4,000 + 1,000. Back: 6,000 − 1,500 = 4,500. Net cost: the 500 spent after the import.
+    assert.deepEqual(await usd(userId).then((b) => [b.available, b.reserved]), [9_500, 0]);
+  });
+
+  it('refuses cards it cannot manage or that belong to someone else, and needs the funds', async () => {
+    const a = await admin();
+    const one = await signedUp();
+    const oneId = await userIdOf(one.c);
+    const two = await signedUp();
+    const twoId = await userIdOf(two.c);
+    const post = (userId: string, providerCardId: string) => a('POST', `/admin/api/users/${userId}/cards/import`, { channel: 'mock', providerCardId });
+
+    // No total limit: nothing to treat as the card's funds.
+    assert.equal((await post(oneId, (await issuerCard({ limit: null })).cardId)).json().error.code, 'card_no_total_limit');
+    // Not enough in the wallet.
+    const first = await issuerCard({ limit: 3_000 });
+    assert.equal((await post(oneId, first.cardId)).statusCode, 402);
+    assert.equal((await services.cardholders.listByUser(oneId)).length, 0, 'nothing adopted on failure');
+    await one.c('POST', '/dev/deposit', { currency: 'USD', amount: 10_000 });
+    assert.equal((await post(oneId, first.cardId)).statusCode, 200);
+    // Another card of the same cardholder goes to the same user only.
+    const sibling = await issuerCard({ limit: 1_000, cardholder: first.holder });
+    assert.equal((await post(twoId, sibling.cardId)).json().error.code, 'cardholder_other_user');
+    // A card of a different cardholder than the one the user already has on this channel.
+    assert.equal((await post(oneId, (await issuerCard({ limit: 1_000 })).cardId)).json().error.code, 'cardholder_mismatch');
+    // Closed at the issuer.
+    const closed = await issuerCard({ limit: 1_000, cardholder: first.holder });
+    await mock.updateCard(closed.cardId, { status: 'CLOSED' });
+    assert.equal((await post(oneId, closed.cardId)).json().error.code, 'card_closed');
+    // Importing moves money: it needs a fresh second check.
+    const fresh = await signedUp();
+    const freshId = (await services.db.prepare('SELECT id FROM users WHERE email = ?').get(fresh.email) as { id: string }).id;
+    await services.users.setRole(freshId, 'admin');
+    assert.equal((await fresh.c('POST', `/admin/api/users/${oneId}/cards/import`, { channel: 'mock', providerCardId: sibling.cardId })).statusCode, 403);
+  });
+});
